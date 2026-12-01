@@ -51,6 +51,7 @@ class EnsembleModel:
         self.numeric_features = None
         self.categorical_features = None
         self.classes_ = None
+        self.threshold = 0.5
 
         self._build_model()
 
@@ -201,83 +202,56 @@ class EnsembleModel:
             )
 
     def _select_features(self, dataframe, training=False):
-        """
-        Выбирает признаки технологического процесса.
-
-        Используются:
-        - product_id;
-        - process__cutting_speed;
-        - process__feed_rate;
-        - process__depth_of_cut;
-        - process__tool_wear;
-        - process__vibration.
-
-        Не используются:
-        - measurement__;
-        - experiment_id;
-        - run_id;
-        - item_id;
-        - target;
-        - simulated_defect;
-        - injected_defects.
-        """
+        """Выбирает product_id и числовые измерения measurement__*."""
 
         self._validate_dataframe(dataframe)
 
         if training:
-            process_columns = [
+            measurement_columns = [
                 column
                 for column in dataframe.columns
-                if column.startswith("process__")
+                if column.startswith("measurement__")
             ]
 
             if "product_id" not in dataframe.columns:
+                raise ValueError("В датасете отсутствует product_id.")
+
+            if not measurement_columns:
                 raise ValueError(
-                    "В датасете отсутствует product_id."
+                    "Не найдены признаки измерений measurement__*."
                 )
 
-            if not process_columns:
-                raise ValueError(
-                    "Не найдены технологические признаки process__."
-                )
-
-            self.numeric_features = process_columns
+            self.numeric_features = measurement_columns
             self.categorical_features = ["product_id"]
-
             self.feature_columns = (
-                self.categorical_features
-                + self.numeric_features
+                self.categorical_features + self.numeric_features
             )
 
         if not self.feature_columns:
-            raise RuntimeError(
-                "Сначала необходимо обучить модель."
-            )
+            raise RuntimeError("Сначала необходимо обучить модель.")
 
         features = dataframe.copy()
 
+        # При эксплуатации конкретное изделие может не иметь части
+        # характеристик, встречавшихся у других изделий при обучении.
+        # Добавляем отсутствующие колонки как NaN: имputation выполняется
+        # обученным preprocessing pipeline.
         for column in self.feature_columns:
             if column not in features.columns:
-                raise ValueError(
-                    f"Отсутствует необходимый признак: {column}"
-                )
+                features[column] = np.nan
 
         features = features[self.feature_columns].copy()
 
         for column in self.numeric_features:
             features[column] = pd.to_numeric(
                 features[column],
-                errors="coerce"
+                errors="coerce",
             )
 
         for column in self.categorical_features:
-            features[column] = (
-                features[column]
-                .astype("string")
-            )
+            features[column] = features[column].astype("string")
 
         return features
-
 
     def fit(self, dataframe, target=None):
         """
@@ -365,57 +339,37 @@ class EnsembleModel:
         return self.model.predict_proba(features)
 
     def predict_quality(self, dataframe):
-        """
-        Возвращает подробный прогноз качества.
-
-        Для каждой записи:
-        - предсказанный класс;
-        - вероятность GOOD;
-        - вероятность DEFECT.
-        """
+        """Возвращает класс и вероятности качества для каждой записи."""
 
         features = self._select_features(dataframe)
-
-        predictions = self.model.predict(features)
         probabilities = self.model.predict_proba(features)
 
         class_indices = {
             int(class_value): index
-            for index, class_value in enumerate(
-                self.model.classes_
-            )
+            for index, class_value in enumerate(self.model.classes_)
         }
-
         good_index = class_indices.get(0)
         defect_index = class_indices.get(1)
 
+        if defect_index is None:
+            raise ValueError("Модель не обучена распознавать класс DEFECT.")
+
         results = []
-
-        for index, prediction in enumerate(predictions):
+        for row_probabilities in probabilities:
             good_probability = (
-                float(probabilities[index][good_index])
-                if good_index is not None
-                else 0.0
+                float(row_probabilities[good_index])
+                if good_index is not None else 0.0
             )
+            defect_probability = float(row_probabilities[defect_index])
+            predicted_class = int(defect_probability >= self.threshold)
 
-            defect_probability = (
-                float(probabilities[index][defect_index])
-                if defect_index is not None
-                else 0.0
-            )
-
-            results.append(
-                {
-                    "predicted_class": int(prediction),
-                    "predicted_status": (
-                        "GOOD"
-                        if prediction == 0
-                        else "DEFECT"
-                    ),
-                    "good_probability": good_probability,
-                    "defect_probability": defect_probability
-                }
-            )
+            results.append({
+                "predicted_class": predicted_class,
+                "predicted_status": "DEFECT" if predicted_class == 1 else "GOOD",
+                "good_probability": good_probability,
+                "defect_probability": defect_probability,
+                "threshold": float(self.threshold),
+            })
 
         return results
 
@@ -550,7 +504,8 @@ class EnsembleModel:
             "categorical_features": self.categorical_features,
             "classes": self.classes_,
             "random_state": self.random_state,
-            "voting_weights": self.voting_weights
+            "voting_weights": self.voting_weights,
+            "threshold": self.threshold,
         }
 
         joblib.dump(
@@ -589,5 +544,6 @@ class EnsembleModel:
         self.classes_ = model_data["classes"]
         self.random_state = model_data["random_state"]
         self.voting_weights = model_data["voting_weights"]
+        self.threshold = float(model_data.get("threshold", 0.5))
 
         return self

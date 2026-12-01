@@ -8,15 +8,18 @@ from datetime import datetime
 
 class MeasurementLogger:
     """
-    Журнал результатов контроля качества.
+    Журнал результатов контроля качества и решений контроллера.
 
-    Сохраняет:
-    - изделие и номер экземпляра;
-    - измеренные характеристики;
-    - статус контроля и обнаруженные дефекты;
-    - сведения об искусственно внесённых дефектах;
-    - идентификаторы эксперимента и запуска;
-    - дату и время обработки.
+    Таблица measurements:
+        Измерения, фактическое качество и результаты ML.
+
+    Таблица control_decisions:
+        Решения контроллера и аналитические предупреждения
+        мониторинга технологического процесса.
+
+    Рекомендации по корректировке процесса не используются.
+
+    Данные управляющих решений не включаются в датасет ML.
     """
 
     def __init__(self, db_path=None):
@@ -56,7 +59,7 @@ class MeasurementLogger:
         return connection
 
     def initialize_database(self):
-        """Создаёт таблицу и обновляет её структуру при необходимости."""
+        """Создаёт таблицы и выполняет миграции."""
 
         with self.get_connection() as connection:
 
@@ -84,7 +87,6 @@ class MeasurementLogger:
                 ).fetchall()
             }
 
-            # Миграция старой базы данных.
             migrations = {
                 "injected_defects_json": (
                     "ALTER TABLE measurements "
@@ -105,35 +107,93 @@ class MeasurementLogger:
                 if column not in existing_columns:
                     connection.execute(sql)
 
+            # Отдельный журнал решений контроллера.
+            # Старые столбцы recommendation_json и
+            # process_warning_json сохраняются для совместимости
+            # с существующей базой данных.
             connection.execute("""
+                CREATE TABLE IF NOT EXISTS control_decisions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+                    measurement_record_id INTEGER,
+
+                    product_id INTEGER NOT NULL,
+                    item_id INTEGER,
+
+                    action TEXT NOT NULL,
+                    reason TEXT,
+
+                    actual_status TEXT,
+                    ml_status TEXT,
+                    defect_probability REAL,
+
+                    simulated_defect INTEGER NOT NULL DEFAULT 0,
+
+                    process_warning_json TEXT,
+                    recommendation_json TEXT,
+                    decision_json TEXT NOT NULL,
+
+                    experiment_id TEXT,
+                    run_id TEXT,
+
+                    created_at TEXT NOT NULL,
+
+                    FOREIGN KEY (measurement_record_id)
+                        REFERENCES measurements(id)
+                        ON DELETE CASCADE
+                )
+            """)
+
+            indexes = [
+                """
                 CREATE INDEX IF NOT EXISTS
                 idx_measurements_product_id
                 ON measurements(product_id)
-            """)
-
-            connection.execute("""
+                """,
+                """
                 CREATE INDEX IF NOT EXISTS
                 idx_measurements_status
                 ON measurements(status)
-            """)
-
-            connection.execute("""
+                """,
+                """
                 CREATE INDEX IF NOT EXISTS
                 idx_measurements_created_at
                 ON measurements(created_at)
-            """)
-
-            connection.execute("""
+                """,
+                """
                 CREATE INDEX IF NOT EXISTS
                 idx_measurements_experiment_id
                 ON measurements(experiment_id)
-            """)
-
-            connection.execute("""
+                """,
+                """
                 CREATE INDEX IF NOT EXISTS
                 idx_measurements_run_id
                 ON measurements(run_id)
-            """)
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS
+                idx_control_measurement_id
+                ON control_decisions(measurement_record_id)
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS
+                idx_control_product_id
+                ON control_decisions(product_id)
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS
+                idx_control_experiment_id
+                ON control_decisions(experiment_id)
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS
+                idx_control_run_id
+                ON control_decisions(run_id)
+                """,
+            ]
+
+            for sql in indexes:
+                connection.execute(sql)
 
             connection.commit()
 
@@ -179,7 +239,7 @@ class MeasurementLogger:
         return where, values
 
     # ---------------------------------------------------------
-    # СОХРАНЕНИЕ РЕЗУЛЬТАТА
+    # СОХРАНЕНИЕ РЕЗУЛЬТАТА КОНТРОЛЯ
     # ---------------------------------------------------------
 
     def log_result(
@@ -190,13 +250,6 @@ class MeasurementLogger:
         experiment_id=None,
         run_id=None,
     ):
-        """
-        Сохраняет результат контроля.
-
-        experiment_id и run_id позволяют разделять
-        данные по экспериментам и отдельным запускам.
-        """
-
         if not isinstance(result, dict):
             raise TypeError(
                 "Результат контроля должен быть словарём."
@@ -312,7 +365,188 @@ class MeasurementLogger:
             return cursor.lastrowid
 
     # ---------------------------------------------------------
-    # ПОЛУЧЕНИЕ ЗАПИСЕЙ
+    # СОХРАНЕНИЕ РЕШЕНИЯ КОНТРОЛЛЕРА
+    # ---------------------------------------------------------
+
+    def log_control_decision(
+        self,
+        decision,
+        measurement_record_id=None,
+        experiment_id=None,
+        run_id=None,
+    ):
+        """
+        Сохраняет решение контроллера отдельно от измерений.
+
+        Сохраняются:
+            - действие контроллера;
+            - причина принятого решения;
+            - фактический статус;
+            - ML-статус;
+            - вероятность дефекта;
+            - предупреждение мониторинга.
+
+        Рекомендации по корректировке процесса не сохраняются.
+        """
+
+        if not isinstance(decision, dict):
+            raise TypeError(
+                "Управляющее решение должно быть словарём."
+            )
+
+        product_id = decision.get("product_id")
+
+        if product_id is None:
+            raise ValueError(
+                "В управляющем решении отсутствует product_id."
+            )
+
+        if experiment_id is None:
+            experiment_id = decision.get("experiment_id")
+
+        if run_id is None:
+            run_id = decision.get("run_id")
+
+        warning = decision.get("process_warning")
+
+        created_at = (
+            decision.get("created_at")
+            or datetime.now().isoformat(timespec="seconds")
+        )
+
+        defect_probability = decision.get(
+            "defect_probability"
+        )
+
+        try:
+            defect_probability = (
+                float(defect_probability)
+                if defect_probability is not None
+                else None
+            )
+        except (TypeError, ValueError):
+            defect_probability = None
+
+        # Не сохраняем устаревшие рекомендации
+        # в JSON решения.
+        decision_to_save = {
+            key: value
+            for key, value in decision.items()
+            if key != "recommendation"
+        }
+
+        with self.get_connection() as connection:
+
+            cursor = connection.execute(
+                """
+                INSERT INTO control_decisions (
+                    measurement_record_id,
+                    product_id,
+                    item_id,
+                    action,
+                    reason,
+                    actual_status,
+                    ml_status,
+                    defect_probability,
+                    simulated_defect,
+                    process_warning_json,
+                    decision_json,
+                    experiment_id,
+                    run_id,
+                    created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    measurement_record_id,
+                    product_id,
+                    decision.get("item_id"),
+                    decision.get("action", "HOLD"),
+                    decision.get("reason"),
+                    decision.get("actual_status"),
+                    decision.get("ml_status"),
+                    defect_probability,
+                    int(bool(decision.get("simulated_defect", False))),
+                    json.dumps(
+                        warning,
+                        ensure_ascii=False,
+                    ) if warning is not None else None,
+                    json.dumps(
+                        decision_to_save,
+                        ensure_ascii=False,
+                    ),
+                    experiment_id,
+                    run_id,
+                    created_at,
+                ),
+            )
+
+            connection.commit()
+
+            return cursor.lastrowid
+
+    # ---------------------------------------------------------
+    # ПОЛУЧЕНИЕ РЕШЕНИЙ КОНТРОЛЛЕРА
+    # ---------------------------------------------------------
+
+    def get_control_decisions(
+        self,
+        product_id=None,
+        experiment_id=None,
+        run_id=None,
+        limit=1000,
+    ):
+        where, values = self._build_filters(
+            product_id=product_id,
+            experiment_id=experiment_id,
+            run_id=run_id,
+        )
+
+        query = """
+            SELECT *
+            FROM control_decisions
+        """ + where + """
+            ORDER BY id DESC
+            LIMIT ?
+        """
+
+        values.append(max(1, int(limit)))
+
+        with self.get_connection() as connection:
+            rows = connection.execute(
+                query,
+                values,
+            ).fetchall()
+
+        results = []
+
+        for row in rows:
+            record = dict(row)
+
+            record["process_warning"] = (
+                json.loads(record["process_warning_json"])
+                if record.get("process_warning_json")
+                else None
+            )
+
+            # Устаревший recommendation_json не удаляется
+            # из SQLite, но больше не используется приложением.
+            record.pop("recommendation_json", None)
+
+            record["decision"] = json.loads(
+                record.pop("decision_json")
+            )
+
+            # Убираем возможные старые рекомендации
+            # из исторического JSON решения.
+            record["decision"].pop("recommendation", None)
+
+            results.append(record)
+
+        return results
+
+    # ---------------------------------------------------------
+    # ПОЛУЧЕНИЕ ЗАПИСЕЙ ИЗМЕРЕНИЙ
     # ---------------------------------------------------------
 
     def get_result(self, record_id):
@@ -367,7 +601,7 @@ class MeasurementLogger:
     def get_experiment_records(self, experiment_id, limit=10000):
         return self.get_all_records(
             experiment_id=experiment_id,
-            limit=limit
+            limit=limit,
         )
 
     # ---------------------------------------------------------
@@ -380,11 +614,6 @@ class MeasurementLogger:
         experiment_id=None,
         run_id=None,
     ):
-        """
-        Статистика по всем записям либо по выбранному
-        изделию, эксперименту или запуску.
-        """
-
         where, values = self._build_filters(
             product_id=product_id,
             experiment_id=experiment_id,
@@ -481,9 +710,10 @@ class MeasurementLogger:
         run_id=None,
     ):
         """
-        Удаляет записи с заданными фильтрами.
+        Удаляет измерения с заданными фильтрами.
 
-        Без фильтров очищает всю таблицу.
+        Связанные управляющие решения удаляются автоматически
+        благодаря ON DELETE CASCADE.
         """
 
         where, values = self._build_filters(

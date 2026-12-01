@@ -1,4 +1,9 @@
 
+import json
+from pathlib import Path
+
+import pandas as pd
+
 from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
@@ -12,52 +17,68 @@ from PySide6.QtWidgets import (
     QTableWidgetItem,
     QHeaderView,
     QScrollArea,
-    QSizePolicy,
-    QAbstractScrollArea,
-    QAbstractItemView,
     QProgressBar,
+    QSizePolicy,
+    QTabWidget,
 )
 from PySide6.QtCore import Qt, QThread, Signal
 
-from application.src.core.dataset_builder import DatasetBuilder
-from application.src.core.model_trainer import ModelTrainer
+from application.src.quality.dataset_builder import DatasetBuilder
+from application.src.quality.model_trainer import ModelTrainer
+from application.src.gui.analytics_page import AnalyticsPage
 
 
 class DatasetTrainingWorker(QThread):
-    """Подготовка данных и обучение модели в отдельном потоке."""
+    """Формирование датасета или обучение моделей в отдельном потоке."""
 
     completed = Signal(object, object, object, object)
     failed = Signal(str)
 
+    def __init__(
+        self,
+        builder=None,
+        dataset_info=None,
+        train_model=False,
+        parent=None,
+    ):
+        super().__init__(parent)
+
+        self.builder = builder
+        self.dataset_info = dataset_info
+        self.train_model = train_model
+
     def run(self):
         try:
-            # Подготовка датасета.
-            builder = DatasetBuilder()
-            dataset = builder.build()
+            if self.builder is None:
+                self.builder = DatasetBuilder()
 
-            if len(dataset) < 10:
-                raise ValueError(
-                    "Для обучения необходимо минимум "
-                    "10 измерений."
+            if self.dataset_info is None:
+                self.dataset_info = self.builder.build_dataset()
+
+            trainer = None
+            metrics = None
+
+            if self.train_model:
+                trainer = ModelTrainer(
+                    dataset_builder=self.builder
                 )
 
-            # Разделение по независимым экспериментам.
-            train_rows, test_rows = builder.split_dataset(
-                train_ratio=0.8
-            )
-
-            # Обучение модели.
-            trainer = ModelTrainer()
-
-            metrics = trainer.train(
-                train_rows=train_rows,
-                test_rows=test_rows,
-                feature_names=builder.feature_names,
-            )
+                metrics = trainer.train(
+                    train_dataframe=self.dataset_info[
+                        "train_dataframe"
+                    ],
+                    test_dataframe=self.dataset_info[
+                        "test_dataframe"
+                    ],
+                    validation_dataframe=self.dataset_info[
+                        "validation_dataframe"
+                    ],
+                    dataset_id=self.dataset_info.get("dataset_id"),
+                )
 
             self.completed.emit(
-                builder,
-                dataset,
+                self.builder,
+                self.dataset_info,
                 trainer,
                 metrics,
             )
@@ -67,33 +88,48 @@ class DatasetTrainingWorker(QThread):
 
 
 class DatasetPage(QWidget):
-    """Подготовка датасета и обучение ML-модели."""
+    """Формирование датасета, обучение и анализ ML-моделей."""
+
+    analytics_updated = Signal(object, object, object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
 
-        self.builder = DatasetBuilder()
-        self.trainer = ModelTrainer()
-        self.dataset = []
+        self.builder = None
+        self.dataset_info = None
+        self.trainer = None
 
-        self.training_thread = None
+        self.worker = None
 
         self.build_ui()
+
+    # =====================================================
+    # ПОСТРОЕНИЕ ИНТЕРФЕЙСА
+    # =====================================================
 
     def build_ui(self):
         page_layout = QVBoxLayout(self)
         page_layout.setContentsMargins(6, 6, 6, 6)
 
+        # Внутренние вкладки страницы обучения.
+        self.inner_tabs = QTabWidget()
+
+        # =================================================
+        # ВКЛАДКА 1. ОБУЧЕНИЕ
+        # =================================================
+
+        self.training_tab = QWidget()
+
+        training_tab_layout = QVBoxLayout(
+            self.training_tab
+        )
+
+        training_tab_layout.setContentsMargins(
+            0, 0, 0, 0
+        )
+
         self.scroll_area = QScrollArea()
         self.scroll_area.setWidgetResizable(True)
-
-        self.scroll_area.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAsNeeded
-        )
-
-        self.scroll_area.setVerticalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAsNeeded
-        )
 
         content = QWidget()
         root = QVBoxLayout(content)
@@ -102,7 +138,7 @@ class DatasetPage(QWidget):
         root.setSpacing(10)
 
         title = QLabel(
-            "Подготовка датасета и обучение модели"
+            "Обучение и анализ ML-моделей"
         )
 
         title.setStyleSheet(
@@ -113,85 +149,103 @@ class DatasetPage(QWidget):
 
         description = QLabel(
             "Формирование экспериментального датасета, "
-            "обучение Random Forest и оценка качества диагностики."
+            "сравнение алгоритмов машинного обучения и "
+            "оценка качества прогнозирования изделий."
         )
 
         description.setWordWrap(True)
         root.addWidget(description)
 
-        # ======================================
-        # ИНФОРМАЦИЯ О ДАТАСЕТЕ
-        # ======================================
+        # -------------------------------------------------
+        # 1. СОСТАВ ДАТАСЕТА
+        # -------------------------------------------------
 
-        info_group = QGroupBox("Состав датасета")
-        info_layout = QVBoxLayout(info_group)
+        dataset_group = QGroupBox(
+            "Состав экспериментального датасета"
+        )
+
+        dataset_layout = QVBoxLayout(dataset_group)
 
         self.total_label = QLabel(
-            "Измерений в источнике: 0"
+            "Записей в датасете: 0"
         )
 
-        self.prepared_label = QLabel(
-            "Подготовлено записей: 0"
+        self.experiments_label = QLabel(
+            "Независимых экспериментов: 0"
         )
 
-        self.skipped_label = QLabel(
-            "Пропущено записей: 0"
+        self.products_label = QLabel(
+            "Количество изделий: 0"
         )
 
         self.features_label = QLabel(
             "Количество признаков: 0"
         )
 
-        self.targets_label = QLabel(
-            "Количество целевых меток: 4"
+        self.classes_label = QLabel(
+            "GOOD: 0 | DEFECT: 0"
         )
+
+        self.process_features_label = QLabel(
+            "Технологические признаки: не определены"
+        )
+
+        self.process_features_label.setWordWrap(True)
 
         for label in (
             self.total_label,
-            self.prepared_label,
-            self.skipped_label,
+            self.experiments_label,
+            self.products_label,
             self.features_label,
-            self.targets_label,
+            self.classes_label,
+            self.process_features_label,
         ):
-            info_layout.addWidget(label)
+            dataset_layout.addWidget(label)
 
-        root.addWidget(info_group)
+        root.addWidget(dataset_group)
 
-        # ======================================
-        # РАСПРЕДЕЛЕНИЕ КЛАССОВ
-        # ======================================
+        # -------------------------------------------------
+        # 2. РАЗДЕЛЕНИЕ НА ВЫБОРКИ
+        # -------------------------------------------------
 
-        classes_group = QGroupBox(
-            "Распределение классов"
+        split_group = QGroupBox(
+            "Разделение по независимым экспериментам"
         )
 
-        classes_layout = QVBoxLayout(classes_group)
+        split_layout = QVBoxLayout(split_group)
 
-        self.classes_label = QLabel(
+        self.split_label = QLabel(
             "Датасет ещё не сформирован."
         )
 
-        self.classes_label.setWordWrap(True)
+        self.split_label.setWordWrap(True)
 
-        self.classes_label.setTextInteractionFlags(
+        self.split_label.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
         )
 
-        classes_layout.addWidget(self.classes_label)
-        root.addWidget(classes_group)
+        split_layout.addWidget(self.split_label)
 
-        # ======================================
-        # ПОДГОТОВКА ДАТАСЕТА
-        # ======================================
+        root.addWidget(split_group)
 
-        dataset_group = QGroupBox(
+        # -------------------------------------------------
+        # 3. УПРАВЛЕНИЕ ДАТАСЕТОМ
+        # -------------------------------------------------
+
+        dataset_control_group = QGroupBox(
             "Подготовка данных"
         )
 
-        dataset_layout = QHBoxLayout(dataset_group)
+        dataset_control_layout = QHBoxLayout(
+            dataset_control_group
+        )
 
         self.build_button = QPushButton(
             "Сформировать датасет"
+        )
+
+        self.build_button.clicked.connect(
+            self.build_dataset
         )
 
         self.export_button = QPushButton(
@@ -200,26 +254,28 @@ class DatasetPage(QWidget):
 
         self.export_button.setEnabled(False)
 
-        self.build_button.clicked.connect(
-            self.build_dataset
-        )
-
         self.export_button.clicked.connect(
             self.export_dataset
         )
 
-        dataset_layout.addWidget(self.build_button)
-        dataset_layout.addWidget(self.export_button)
-        dataset_layout.addStretch()
+        dataset_control_layout.addWidget(
+            self.build_button
+        )
 
-        root.addWidget(dataset_group)
+        dataset_control_layout.addWidget(
+            self.export_button
+        )
 
-        # ======================================
-        # ОБУЧЕНИЕ МОДЕЛИ
-        # ======================================
+        dataset_control_layout.addStretch()
+
+        root.addWidget(dataset_control_group)
+
+        # -------------------------------------------------
+        # 4. ОБУЧЕНИЕ МОДЕЛЕЙ
+        # -------------------------------------------------
 
         training_group = QGroupBox(
-            "Обучение модели машинного обучения"
+            "Обучение и сравнение моделей"
         )
 
         training_layout = QVBoxLayout(training_group)
@@ -227,31 +283,25 @@ class DatasetPage(QWidget):
         training_buttons = QHBoxLayout()
 
         self.train_button = QPushButton(
-            "Обучить модель Random Forest"
+            "Обучить и сравнить модели"
         )
+
+        self.train_button.setEnabled(False)
 
         self.train_button.clicked.connect(
-            self.train_model
+            self.train_models
         )
 
-        self.save_model_button = QPushButton(
-            "Сохранить обученную модель"
+        training_buttons.addWidget(
+            self.train_button
         )
 
-        self.save_model_button.setEnabled(False)
-
-        self.save_model_button.clicked.connect(
-            self.save_model
-        )
-
-        training_buttons.addWidget(self.train_button)
-        training_buttons.addWidget(self.save_model_button)
         training_buttons.addStretch()
 
         training_layout.addLayout(training_buttons)
 
         self.training_status = QLabel(
-            "Модель ещё не обучалась."
+            "Сначала сформируйте датасет."
         )
 
         self.training_status.setWordWrap(True)
@@ -260,8 +310,8 @@ class DatasetPage(QWidget):
             self.training_status
         )
 
-        # Индикатор выполнения.
         self.training_progress = QProgressBar()
+
         self.training_progress.setRange(0, 0)
         self.training_progress.setTextVisible(False)
         self.training_progress.hide()
@@ -270,55 +320,179 @@ class DatasetPage(QWidget):
             self.training_progress
         )
 
-        self.metrics_label = QLabel(
-            "Метрики качества появятся после обучения."
+        root.addWidget(training_group)
+
+        # -------------------------------------------------
+        # 5. СРАВНЕНИЕ МОДЕЛЕЙ
+        # -------------------------------------------------
+
+        comparison_group = QGroupBox(
+            "Сравнение моделей на Validation"
         )
 
-        self.metrics_label.setWordWrap(True)
+        comparison_layout = QVBoxLayout(comparison_group)
 
-        training_layout.addWidget(
-            self.metrics_label
+        comparison_description = QLabel(
+            "Лучшая модель выбирается по F1-score "
+            "на валидационной выборке. "
+            "Тестовая выборка при выборе модели не используется."
         )
 
-        self.metrics_table = QTableWidget()
-        self.configure_table(self.metrics_table)
+        comparison_description.setWordWrap(True)
 
-        self.metrics_table.setColumnCount(4)
+        comparison_layout.addWidget(comparison_description)
 
-        self.metrics_table.setHorizontalHeaderLabels([
-            "Неисправность",
+        self.comparison_table = QTableWidget()
+
+        self.configure_table(
+            self.comparison_table
+        )
+
+        self.comparison_table.setColumnCount(6)
+
+        self.comparison_table.setHorizontalHeaderLabels([
+            "Модель",
+            "Accuracy",
             "Precision",
             "Recall",
             "F1-score",
+            "ROC-AUC",
         ])
 
-        self.metrics_table.setMaximumHeight(190)
-        self.metrics_table.setMinimumHeight(150)
+        self.comparison_table.setMinimumHeight(190)
 
-        metrics_header = (
-            self.metrics_table.horizontalHeader()
+        comparison_header = (
+            self.comparison_table.horizontalHeader()
         )
 
-        metrics_header.setSectionResizeMode(
+        comparison_header.setSectionResizeMode(
             0,
             QHeaderView.ResizeMode.Stretch
         )
 
-        for column in range(1, 4):
-            metrics_header.setSectionResizeMode(
+        for column in range(1, 6):
+            comparison_header.setSectionResizeMode(
                 column,
                 QHeaderView.ResizeMode.ResizeToContents
             )
 
-        training_layout.addWidget(
-            self.metrics_table
+        comparison_layout.addWidget(
+            self.comparison_table
         )
 
-        root.addWidget(training_group)
+        self.best_model_label = QLabel(
+            "Лучшая модель ещё не определена."
+        )
 
-        # ======================================
-        # ПРЕДВАРИТЕЛЬНЫЙ ПРОСМОТР
-        # ======================================
+        self.best_model_label.setWordWrap(True)
+
+        comparison_layout.addWidget(
+            self.best_model_label
+        )
+
+        root.addWidget(comparison_group)
+
+        # -------------------------------------------------
+        # 6. ИТОГОВАЯ ОЦЕНКА НА TEST
+        # -------------------------------------------------
+
+        test_group = QGroupBox(
+            "Итоговая оценка выбранной модели на Test"
+        )
+
+        test_layout = QVBoxLayout(test_group)
+
+        self.test_metrics_label = QLabel(
+            "Результаты появятся после обучения."
+        )
+
+        self.test_metrics_label.setWordWrap(True)
+
+        test_layout.addWidget(
+            self.test_metrics_label
+        )
+
+        self.confusion_label = QLabel(
+            "Матрица ошибок ещё не сформирована."
+        )
+
+        self.confusion_label.setWordWrap(True)
+
+        self.confusion_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+
+        test_layout.addWidget(
+            self.confusion_label
+        )
+
+        root.addWidget(test_group)
+
+        # -------------------------------------------------
+        # 7. МЕТРИКИ ПО ИЗДЕЛИЯМ
+        # -------------------------------------------------
+
+        product_metrics_group = QGroupBox(
+            "Результаты тестирования по каждому изделию"
+        )
+
+        product_metrics_layout = QVBoxLayout(
+            product_metrics_group
+        )
+
+        product_metrics_description = QLabel(
+            "Оценка проводится отдельно для каждого изделия "
+            "из тестовой выборки. Если в выборке отсутствует "
+            "один из классов, ROC-AUC для этого изделия не рассчитывается."
+        )
+
+        product_metrics_description.setWordWrap(True)
+
+        product_metrics_layout.addWidget(
+            product_metrics_description
+        )
+
+        self.product_metrics_table = QTableWidget()
+
+        self.configure_table(
+            self.product_metrics_table
+        )
+
+        self.product_metrics_table.setColumnCount(9)
+
+        self.product_metrics_table.setHorizontalHeaderLabels([
+            "Изделие",
+            "Записей",
+            "GOOD",
+            "DEFECT",
+            "Accuracy",
+            "Precision",
+            "Recall",
+            "F1",
+            "ROC-AUC",
+        ])
+
+        self.product_metrics_table.setMinimumHeight(180)
+
+        product_header = (
+            self.product_metrics_table.horizontalHeader()
+        )
+
+        product_header.setSectionResizeMode(
+            QHeaderView.ResizeMode.ResizeToContents
+        )
+
+        product_header.setMinimumSectionSize(85)
+
+        product_metrics_layout.addWidget(
+            self.product_metrics_table
+        )
+
+        root.addWidget(product_metrics_group)
+
+        # -------------------------------------------------
+        # 8. ПРОСМОТР ДАТАСЕТА
+        # -------------------------------------------------
 
         preview_group = QGroupBox(
             "Предварительный просмотр датасета"
@@ -327,65 +501,100 @@ class DatasetPage(QWidget):
         preview_layout = QVBoxLayout(preview_group)
 
         preview_info = QLabel(
-            "Показаны первые 20 записей. "
-            "Для просмотра всех признаков используйте "
-            "горизонтальную прокрутку."
+            "Первые 20 записей сформированного датасета. "
+            "Измеренные характеристики не используются "
+            "в качестве признаков модели."
         )
 
         preview_info.setWordWrap(True)
 
         preview_layout.addWidget(preview_info)
 
-        self.table = QTableWidget()
-        self.configure_table(self.table)
+        self.dataset_table = QTableWidget()
 
-        self.table.setSelectionBehavior(
-            QTableWidget.SelectionBehavior.SelectRows
+        self.configure_table(
+            self.dataset_table
         )
 
-        self.table.setMinimumHeight(420)
+        self.dataset_table.setMinimumHeight(350)
 
-        self.table.setSizePolicy(
+        self.dataset_table.setSizePolicy(
             QSizePolicy.Policy.Expanding,
             QSizePolicy.Policy.Expanding,
         )
 
-        header = self.table.horizontalHeader()
-
-        header.setSectionResizeMode(
+        self.dataset_table.horizontalHeader().setSectionResizeMode(
             QHeaderView.ResizeMode.ResizeToContents
         )
 
-        header.setMinimumSectionSize(110)
-        header.setDefaultSectionSize(140)
+        preview_layout.addWidget(
+            self.dataset_table
+        )
 
-        self.table.verticalHeader().setDefaultSectionSize(28)
-
-        preview_layout.addWidget(self.table)
         root.addWidget(preview_group)
+
+        # -------------------------------------------------
+        # 9. СОСТОЯНИЕ СИСТЕМЫ
+        # -------------------------------------------------
 
         self.result_label = QLabel(
             "Ожидание формирования датасета."
         )
 
         self.result_label.setWordWrap(True)
+
         root.addWidget(self.result_label)
 
         root.addStretch()
 
         self.scroll_area.setWidget(content)
-        page_layout.addWidget(self.scroll_area)
 
-    # ==========================================
+        training_tab_layout.addWidget(
+            self.scroll_area
+        )
+
+        self.inner_tabs.addTab(
+            self.training_tab,
+            "Обучение"
+        )
+
+        # =================================================
+        # ВКЛАДКА 2. АНАЛИТИКА ML
+        # =================================================
+
+        self.analytics_page = AnalyticsPage(self)
+
+        self.analytics_updated.connect(
+            self.analytics_page.update_data
+        )
+
+        self.inner_tabs.addTab(
+            self.analytics_page,
+            "Аналитика ML"
+        )
+
+        # Загрузка сохранённых данных при переходе
+        # на вкладку аналитики.
+        self.inner_tabs.currentChanged.connect(
+            self.on_inner_tab_changed
+        )
+
+        page_layout.addWidget(
+            self.inner_tabs
+        )
+
+    # =====================================================
     # НАСТРОЙКА ТАБЛИЦ
-    # ==========================================
+    # =====================================================
 
-    def configure_table(self, table):
+    @staticmethod
+    def configure_table(table):
         table.setEditTriggers(
             QTableWidget.EditTrigger.NoEditTriggers
         )
 
         table.setAlternatingRowColors(True)
+        table.setWordWrap(False)
 
         table.setHorizontalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAsNeeded
@@ -395,167 +604,558 @@ class DatasetPage(QWidget):
             Qt.ScrollBarPolicy.ScrollBarAsNeeded
         )
 
-        table.setSizeAdjustPolicy(
-            QAbstractScrollArea.SizeAdjustPolicy.AdjustToContents
+        table.setSelectionBehavior(
+            QTableWidget.SelectionBehavior.SelectRows
         )
 
-        table.setWordWrap(False)
+        table.verticalHeader().setDefaultSectionSize(28)
 
-        table.setTextElideMode(
-            Qt.TextElideMode.ElideNone
-        )
+    # =====================================================
+    # ЗАГРУЗКА СОХРАНЁННЫХ ДАННЫХ ДЛЯ АНАЛИТИКИ
+    # =====================================================
 
-        table.setHorizontalScrollMode(
-            QAbstractItemView.ScrollMode.ScrollPerPixel
-        )
+    def on_inner_tab_changed(self, index):
+        """Обрабатывает переход на вкладку аналитики."""
 
-        table.setVerticalScrollMode(
-            QAbstractItemView.ScrollMode.ScrollPerPixel
-        )
+        if self.inner_tabs.widget(index) == self.analytics_page:
+            self.load_saved_analytics()
 
-    # ==========================================
-    # ФОРМИРОВАНИЕ ДАТАСЕТА
-    # ==========================================
+    def load_saved_analytics(self):
+        """
+        Загружает существующий датасет и результаты обучения.
 
-    def build_dataset(self):
-        if self.training_thread is not None:
+        Не формирует новый датасет и не запускает обучение.
+        """
+
+        if self.worker is not None:
+            return
+
+        try:
+            builder = DatasetBuilder()
+
+            # -------------------------------------------------
+            # 1. ЗАГРУЗКА СОХРАНЁННОГО ДАТАСЕТА
+            # -------------------------------------------------
+
+            dataset_info = builder.load_saved_dataset()
+
+            if dataset_info is None:
+                self.builder = None
+                self.dataset_info = None
+                self.trainer = None
+
+                self.analytics_page.update_data(
+                    None,
+                    None,
+                    None
+                )
+
+                self.training_status.setText(
+                    "Сохранённый датасет не найден. "
+                    "Для построения аналитики сначала "
+                    "сформируйте датасет."
+                )
+
+                self.result_label.setText(
+                    "Нет сохранённых данных для аналитики."
+                )
+
+                self.train_button.setEnabled(False)
+                self.export_button.setEnabled(False)
+
+                return
+
+            self.builder = builder
+            self.dataset_info = dataset_info
+
+            self.update_dataset_statistics()
+            self.update_dataset_table()
+
+            self.train_button.setEnabled(True)
+            self.export_button.setEnabled(True)
+
+            # -------------------------------------------------
+            # 2. ПУТИ К СОХРАНЁННЫМ РЕЗУЛЬТАТАМ
+            # -------------------------------------------------
+
+            report_path = (
+                builder.output_dir / "model_comparison.json"
+            )
+
+            comparison_path = (
+                builder.output_dir / "model_comparison.csv"
+            )
+
+            # -------------------------------------------------
+            # 3. ПРОВЕРКА НАЛИЧИЯ ОТЧЁТА
+            # -------------------------------------------------
+
+            if not report_path.is_file():
+                self.analytics_page.update_data(
+                    dataset_info,
+                    None,
+                    None
+                )
+
+                self.training_status.setText(
+                    "Сохранённый датасет загружен. "
+                    "Результаты обучения отсутствуют. "
+                    "Для полной аналитики необходимо обучить модели."
+                )
+
+                self.result_label.setText(
+                    "Данные датасета восстановлены из предыдущего запуска."
+                )
+
+                return
+
+            with open(
+                report_path,
+                "r",
+                encoding="utf-8"
+            ) as file:
+                report = json.load(file)
+
+            if not isinstance(report, dict):
+                raise ValueError(
+                    "Файл model_comparison.json имеет "
+                    "некорректную структуру."
+                )
+
+            # -------------------------------------------------
+            # 4. ПРОВЕРКА СВЯЗИ ДАТАСЕТА И МОДЕЛИ
+            # -------------------------------------------------
+
+            dataset_id = dataset_info.get("dataset_id")
+            model_dataset_id = report.get("dataset_id")
+
+            if (
+                not dataset_id
+                or not model_dataset_id
+                or str(dataset_id) != str(model_dataset_id)
+            ):
+                self.analytics_page.update_data(
+                    dataset_info,
+                    None,
+                    None
+                )
+
+                self.training_status.setText(
+                    "Датасет загружен, но сохранённые результаты "
+                    "обучения отсутствуют или относятся к другой "
+                    "версии датасета. Для полной аналитики "
+                    "необходимо обучить модели на текущем датасете."
+                )
+
+                self.result_label.setText(
+                    "Доступна аналитика датасета. "
+                    "Результаты старого обучения не используются."
+                )
+
+                return
+
+            # -------------------------------------------------
+            # 5. ПРОВЕРКА НАЛИЧИЯ TEST-РЕЗУЛЬТАТОВ
+            # -------------------------------------------------
+
+            test_results = report.get("test_results")
+
+            if (
+                not isinstance(test_results, dict)
+                or not isinstance(
+                    test_results.get("metrics"),
+                    dict
+                )
+            ):
+                self.analytics_page.update_data(
+                    dataset_info,
+                    None,
+                    None
+                )
+
+                self.training_status.setText(
+                    "Датасет загружен, но результаты тестирования "
+                    "модели отсутствуют. Необходимо повторно "
+                    "обучить модели."
+                )
+
+                return
+
+            # -------------------------------------------------
+            # 6. ВОССТАНОВЛЕНИЕ СРАВНЕНИЯ МОДЕЛЕЙ
+            # -------------------------------------------------
+
+            comparison = pd.DataFrame()
+
+            if comparison_path.is_file():
+                comparison = pd.read_csv(
+                    comparison_path
+                )
+
+            elif isinstance(report.get("results"), list):
+                comparison = pd.DataFrame(
+                    report["results"]
+                )
+
+            elif isinstance(report.get("models"), list):
+                comparison = pd.DataFrame(
+                    report["models"]
+                )
+
+            # -------------------------------------------------
+            # 7. ВОССТАНОВЛЕНИЕ СЛОВАРЯ МЕТРИК
+            # -------------------------------------------------
+
+            metrics = {
+                "results": report.get(
+                    "results",
+                    report.get("models", [])
+                ),
+                "comparison": comparison,
+                "best_model": report.get("best_model"),
+                "best_threshold": report.get("best_threshold"),
+                "selection_metric": report.get("selection_metric"),
+                "test_results": test_results,
+            }
+
+            # -------------------------------------------------
+            # 8. ПЕРЕДАЧА ДАННЫХ В АНАЛИТИКУ
+            # -------------------------------------------------
+
+            self.analytics_page.update_data(
+                dataset_info,
+                metrics,
+                None
+            )
+
+            self.training_status.setText(
+                "Сохранённый датасет и результаты обучения "
+                "успешно загружены."
+            )
+
+            self.result_label.setText(
+                "Аналитика восстановлена из данных предыдущего запуска. "
+                "Повторное формирование датасета и обучение не выполнялись."
+            )
+
+        except Exception as error:
+            self.analytics_page.update_data(
+                None,
+                None,
+                None
+            )
+
+            self.training_status.setText(
+                "Не удалось загрузить сохранённые данные аналитики."
+            )
+
+            self.result_label.setText(
+                f"Ошибка загрузки аналитики: {error}"
+            )
+
+            QMessageBox.warning(
+                self,
+                "Ошибка загрузки аналитики",
+                str(error)
+            )
+
+    # =====================================================
+    # ЗАПУСК ФОНОВОЙ ОПЕРАЦИИ
+    # =====================================================
+
+    def start_worker(
+        self,
+        builder=None,
+        dataset_info=None,
+        train_model=False,
+    ):
+        if self.worker is not None:
             return
 
         self.build_button.setEnabled(False)
         self.train_button.setEnabled(False)
+        self.export_button.setEnabled(False)
 
-        try:
-            self.builder = DatasetBuilder()
-            self.dataset = self.builder.build()
+        self.training_progress.show()
 
-            self.update_statistics()
-            self.update_table()
-
-            self.export_button.setEnabled(
-                len(self.dataset) >= 2
+        if train_model:
+            self.training_status.setText(
+                "Выполняется обучение четырёх моделей. "
+                "Не закрывайте приложение."
+            )
+        else:
+            self.training_status.setText(
+                "Формируется датасет и выполняется "
+                "разделение на Train, Validation и Test."
             )
 
-            self.trainer = ModelTrainer()
+        self.result_label.setText(
+            "Операция выполняется в фоновом потоке."
+        )
 
-            self.save_model_button.setEnabled(False)
-            self.metrics_table.setRowCount(0)
+        self.worker = DatasetTrainingWorker(
+            builder=builder,
+            dataset_info=dataset_info,
+            train_model=train_model,
+            parent=self,
+        )
 
-            self.metrics_label.setText(
-                "Обучите модель на сформированном датасете."
+        self.worker.completed.connect(
+            self.on_worker_completed
+        )
+
+        self.worker.failed.connect(
+            self.on_worker_failed
+        )
+
+        self.worker.finished.connect(
+            self.on_worker_finished
+        )
+
+        self.worker.start()
+
+    # =====================================================
+    # ФОРМИРОВАНИЕ ДАТАСЕТА
+    # =====================================================
+
+    def build_dataset(self):
+        if self.worker is not None:
+            return
+
+        self.analytics_updated.emit(None, None, None)
+
+        self.trainer = None
+        self.dataset_info = None
+        self.builder = None
+
+        self.clear_training_results()
+
+        self.start_worker(
+            train_model=False
+        )
+
+    # =====================================================
+    # ОБУЧЕНИЕ МОДЕЛЕЙ
+    # =====================================================
+
+    def train_models(self):
+        if self.worker is not None:
+            return
+
+        if self.builder is None or self.dataset_info is None:
+            QMessageBox.information(
+                self,
+                "Обучение моделей",
+                "Сначала сформируйте датасет."
             )
+            return
+
+        self.trainer = None
+        self.clear_training_results()
+
+        self.analytics_updated.emit(
+            self.dataset_info,
+            None,
+            None
+        )
+
+        self.start_worker(
+            builder=self.builder,
+            dataset_info=self.dataset_info,
+            train_model=True,
+        )
+
+    # =====================================================
+    # ОБРАБОТКА УСПЕШНОГО ЗАВЕРШЕНИЯ
+    # =====================================================
+
+    def on_worker_completed(
+        self,
+        builder,
+        dataset_info,
+        trainer,
+        metrics,
+    ):
+        self.builder = builder
+        self.dataset_info = dataset_info
+        self.trainer = trainer
+
+        self.update_dataset_statistics()
+        self.update_dataset_table()
+
+        if metrics is not None:
+            self.show_training_results(metrics)
 
             self.training_status.setText(
-                "Датасет сформирован. "
-                "Модель ещё не обучалась."
+                "Обучение завершено успешно.\n"
+                f"Выбрана модель: {metrics['best_model']}"
             )
 
             self.result_label.setText(
-                "Датасет успешно сформирован."
-            )
-
-        except Exception as error:
-            self.dataset = []
-
-            self.export_button.setEnabled(False)
-
-            QMessageBox.critical(
-                self,
-                "Ошибка формирования датасета",
-                str(error),
-            )
-
-        finally:
-            self.build_button.setEnabled(True)
-            self.train_button.setEnabled(True)
-
-    # ==========================================
-    # СТАТИСТИКА
-    # ==========================================
-
-    def update_statistics(self):
-        self.total_label.setText(
-            "Измерений в источнике: "
-            f"{self.builder.total_source_rows}"
-        )
-
-        self.prepared_label.setText(
-            "Подготовлено записей: "
-            f"{len(self.dataset)}"
-        )
-
-        self.skipped_label.setText(
-            "Пропущено записей: "
-            f"{self.builder.skipped_rows}"
-        )
-
-        self.features_label.setText(
-            "Количество признаков: "
-            f"{len(self.builder.feature_names)}"
-        )
-
-        distribution = self.builder.class_distribution
-
-        if distribution:
-            lines = []
-
-            for label, count in sorted(
-                distribution.items(),
-                key=lambda item: item[1],
-                reverse=True,
-            ):
-                percentage = (
-                    count / len(self.dataset) * 100
-                    if self.dataset else 0
-                )
-
-                lines.append(
-                    f"{label}: {count} ({percentage:.1f}%)"
-                )
-
-            self.classes_label.setText(
-                "\n".join(lines)
+                "Все алгоритмы обучены и сравнены. "
+                "Лучшая модель сохранена в data/model/best_model.joblib."
             )
 
         else:
-            self.classes_label.setText("Нет данных.")
+            self.training_status.setText(
+                "Датасет сформирован и сохранён."
+            )
 
-    # ==========================================
-    # ТАБЛИЦА ДАТАСЕТА
-    # ==========================================
+            self.result_label.setText(
+                "Теперь можно запустить обучение и сравнение моделей."
+            )
 
-    def update_table(self):
-        if not self.dataset:
-            self.table.clear()
-            self.table.setRowCount(0)
-            self.table.setColumnCount(0)
+        self.analytics_updated.emit(
+            self.dataset_info,
+            metrics,
+            self.trainer
+        )
+
+        self.train_button.setEnabled(True)
+        self.export_button.setEnabled(True)
+
+    # =====================================================
+    # ОБРАБОТКА ОШИБКИ
+    # =====================================================
+
+    def on_worker_failed(self, error_message):
+        self.training_status.setText(
+            "Операция завершилась с ошибкой."
+        )
+
+        self.result_label.setText(
+            "Не удалось выполнить операцию."
+        )
+
+        QMessageBox.critical(
+            self,
+            "Ошибка",
+            error_message,
+        )
+
+    # =====================================================
+    # ЗАВЕРШЕНИЕ ПОТОКА
+    # =====================================================
+
+    def on_worker_finished(self):
+        self.worker = None
+
+        self.training_progress.hide()
+
+        self.build_button.setEnabled(True)
+
+        self.train_button.setEnabled(
+            self.dataset_info is not None
+        )
+
+        self.export_button.setEnabled(
+            self.dataset_info is not None
+        )
+
+    # =====================================================
+    # СТАТИСТИКА ДАТАСЕТА
+    # =====================================================
+
+    def update_dataset_statistics(self):
+        info = self.dataset_info
+
+        self.total_label.setText(
+            f"Записей в датасете: {info['total']}"
+        )
+
+        self.experiments_label.setText(
+            f"Независимых экспериментов: {info['experiments']}"
+        )
+
+        self.products_label.setText(
+            f"Количество изделий: {info['products']}"
+        )
+
+        self.features_label.setText(
+            f"Количество признаков: {info['features']}"
+        )
+
+        self.classes_label.setText(
+            f"GOOD: {info['good']} | DEFECT: {info['defect']}"
+        )
+
+        self.process_features_label.setText(
+            "Технологические признаки: "
+            + ", ".join(info["process_features"])
+        )
+
+        self.split_label.setText(
+            "Train:\n"
+            f"  Записей: {info['train']}\n"
+            f"  Экспериментов: {info['train_experiments']}\n"
+            f"  GOOD: {info['train_good']}\n"
+            f"  DEFECT: {info['train_defect']}\n\n"
+            "Validation:\n"
+            f"  Записей: {info['validation']}\n"
+            f"  Экспериментов: {info['validation_experiments']}\n"
+            f"  GOOD: {info['validation_good']}\n"
+            f"  DEFECT: {info['validation_defect']}\n\n"
+            "Test:\n"
+            f"  Записей: {info['test']}\n"
+            f"  Экспериментов: {info['test_experiments']}\n"
+            f"  GOOD: {info['test_good']}\n"
+            f"  DEFECT: {info['test_defect']}"
+        )
+
+    # =====================================================
+    # ПРОСМОТР ДАТАСЕТА
+    # =====================================================
+
+    def update_dataset_table(self):
+        dataframe = self.dataset_info["dataframe"]
+
+        if dataframe is None or dataframe.empty:
+            self.dataset_table.clear()
+            self.dataset_table.setRowCount(0)
+            self.dataset_table.setColumnCount(0)
             return
 
-        preview_rows = self.dataset[:20]
-        columns = list(self.dataset[0].keys())
+        preview = dataframe.head(20)
 
-        self.table.setUpdatesEnabled(False)
+        self.fill_dataframe_table(
+            self.dataset_table,
+            preview,
+        )
+
+    # =====================================================
+    # ЗАПОЛНЕНИЕ ТАБЛИЦЫ DATAFRAME
+    # =====================================================
+
+    @staticmethod
+    def fill_dataframe_table(table, dataframe):
+        if dataframe is None or dataframe.empty:
+            table.clear()
+            table.setRowCount(0)
+            table.setColumnCount(0)
+            return
+
+        table.setUpdatesEnabled(False)
 
         try:
-            self.table.clear()
+            table.clear()
 
-            self.table.setRowCount(
-                len(preview_rows)
+            table.setRowCount(len(dataframe))
+            table.setColumnCount(len(dataframe.columns))
+
+            table.setHorizontalHeaderLabels(
+                [str(column) for column in dataframe.columns]
             )
 
-            self.table.setColumnCount(
-                len(columns)
-            )
+            for row_index, row in enumerate(
+                dataframe.itertuples(index=False, name=None)
+            ):
+                for column_index, value in enumerate(row):
+                    if pd.isna(value):
+                        value_text = ""
 
-            self.table.setHorizontalHeaderLabels(
-                columns
-            )
+                    elif isinstance(value, float):
+                        value_text = f"{value:.4f}"
 
-            for row_index, row in enumerate(preview_rows):
-                for column_index, column in enumerate(columns):
-                    value = row.get(column)
-
-                    if isinstance(value, float):
-                        value_text = f"{value:.3f}"
                     else:
                         value_text = str(value)
 
@@ -565,279 +1165,227 @@ class DatasetPage(QWidget):
                         Qt.AlignmentFlag.AlignCenter
                     )
 
-                    self.table.setItem(
+                    table.setItem(
                         row_index,
                         column_index,
                         item,
                     )
 
         finally:
-            self.table.setUpdatesEnabled(True)
-            self.table.viewport().update()
+            table.setUpdatesEnabled(True)
 
-        self.table.resizeColumnsToContents()
+        table.resizeColumnsToContents()
 
-        self.table.horizontalHeader().setMinimumSectionSize(
-            110
+    # =====================================================
+    # СРАВНЕНИЕ МОДЕЛЕЙ
+    # =====================================================
+
+    def show_training_results(self, metrics):
+        comparison = metrics["comparison"]
+
+        self.comparison_table.setRowCount(
+            len(comparison)
         )
 
-        self.result_label.setText(
-            f"Показано {len(preview_rows)} "
-            f"из {len(self.dataset)} записей."
+        for row_index, row in comparison.iterrows():
+            values = [
+                str(row["model"]),
+                self.format_metric(row["accuracy"]),
+                self.format_metric(row["precision"]),
+                self.format_metric(row["recall"]),
+                self.format_metric(row["f1"]),
+                self.format_metric(row["roc_auc"]),
+            ]
+
+            for column_index, value in enumerate(values):
+                item = QTableWidgetItem(value)
+
+                item.setTextAlignment(
+                    Qt.AlignmentFlag.AlignCenter
+                )
+
+                self.comparison_table.setItem(
+                    row_index,
+                    column_index,
+                    item,
+                )
+
+            if row["model"] == metrics["best_model"]:
+                for column_index in range(6):
+                    item = self.comparison_table.item(
+                        row_index,
+                        column_index
+                    )
+
+                    if item is not None:
+                        item.setBackground(
+                            Qt.GlobalColor.darkGreen
+                        )
+
+        self.comparison_table.resizeColumnsToContents()
+
+        best_metrics = metrics["best_validation_metrics"]
+
+        self.best_model_label.setText(
+            f"Выбранная модель: {metrics['best_model']}\n"
+            "Критерий выбора: F1-score на Validation\n"
+            f"Validation F1: {best_metrics['f1']:.4f}"
         )
 
-    # ==========================================
-    # ЭКСПОРТ
-    # ==========================================
+        self.show_test_metrics(
+            metrics["test_results"]
+        )
+
+    # =====================================================
+    # МЕТРИКИ TEST
+    # =====================================================
+
+    def show_test_metrics(self, test_results):
+        best_metrics = test_results["metrics"]
+
+        self.test_metrics_label.setText(
+            f"Выбранная модель: {test_results['best_model']}\n\n"
+            f"Accuracy: {best_metrics['accuracy']:.4f}\n"
+            f"Precision (DEFECT): {best_metrics['precision']:.4f}\n"
+            f"Recall (DEFECT): {best_metrics['recall']:.4f}\n"
+            f"F1-score (DEFECT): {best_metrics['f1']:.4f}\n"
+            f"ROC-AUC: {self.format_metric(best_metrics['roc_auc'])}"
+        )
+
+        matrix = best_metrics["confusion_matrix"]
+
+        tn = matrix[0][0]
+        fp = matrix[0][1]
+        fn = matrix[1][0]
+        tp = matrix[1][1]
+
+        self.confusion_label.setText(
+            "Матрица ошибок:\n\n"
+            "                         Прогноз GOOD    Прогноз DEFECT\n"
+            f"Факт GOOD:                  {tn}                  {fp}\n"
+            f"Факт DEFECT:                {fn}                  {tp}\n\n"
+            f"Верно определено GOOD: {tn}\n"
+            f"Ошибочно определено GOOD как DEFECT: {fp}\n"
+            f"Пропущено дефектных изделий: {fn}\n"
+            f"Верно определено DEFECT: {tp}"
+        )
+
+        self.show_product_metrics(
+            best_metrics.get("per_product", {})
+        )
+
+    # =====================================================
+    # МЕТРИКИ ПО ИЗДЕЛИЯМ
+    # =====================================================
+
+    def show_product_metrics(self, product_metrics):
+        self.product_metrics_table.setRowCount(
+            len(product_metrics)
+        )
+
+        for row_index, (product_id, data) in enumerate(
+            product_metrics.items()
+        ):
+            values = [
+                str(product_id),
+                str(data["records"]),
+                str(data["good_count"]),
+                str(data["defect_count"]),
+                self.format_metric(data["accuracy"]),
+                self.format_metric(data["precision"]),
+                self.format_metric(data["recall"]),
+                self.format_metric(data["f1"]),
+                self.format_metric(data["roc_auc"]),
+            ]
+
+            for column_index, value in enumerate(values):
+                item = QTableWidgetItem(value)
+
+                item.setTextAlignment(
+                    Qt.AlignmentFlag.AlignCenter
+                )
+
+                self.product_metrics_table.setItem(
+                    row_index,
+                    column_index,
+                    item,
+                )
+
+        self.product_metrics_table.resizeColumnsToContents()
+
+    # =====================================================
+    # ФОРМАТИРОВАНИЕ МЕТРИК
+    # =====================================================
+
+    @staticmethod
+    def format_metric(value):
+        if value is None or pd.isna(value):
+            return "—"
+
+        return f"{float(value):.4f}"
+
+    # =====================================================
+    # ОЧИСТКА РЕЗУЛЬТАТОВ ОБУЧЕНИЯ
+    # =====================================================
+
+    def clear_training_results(self):
+        self.comparison_table.setRowCount(0)
+        self.product_metrics_table.setRowCount(0)
+
+        self.best_model_label.setText(
+            "Лучшая модель ещё не определена."
+        )
+
+        self.test_metrics_label.setText(
+            "Результаты появятся после обучения."
+        )
+
+        self.confusion_label.setText(
+            "Матрица ошибок ещё не сформирована."
+        )
+
+    # =====================================================
+    # ЭКСПОРТ ВЫБОРОК
+    # =====================================================
 
     def export_dataset(self):
-        if self.training_thread is not None:
-            return
-
-        if len(self.dataset) < 2:
-            QMessageBox.information(
-                self,
-                "Экспорт",
-                "Недостаточно данных для разделения выборок.",
-            )
+        if self.dataset_info is None:
             return
 
         directory = QFileDialog.getExistingDirectory(
             self,
-            "Выбрать папку для экспорта датасета",
+            "Выбрать папку для экспорта выборок",
         )
 
         if not directory:
             return
 
-        self.export_button.setEnabled(False)
-
         try:
-            result = self.builder.export_bundle(
-                directory
+            export_builder = DatasetBuilder(
+                output_dir=Path(directory)
+            )
+
+            paths = export_builder.save_dataset(
+                self.dataset_info["dataframe"],
+                self.dataset_info["train_dataframe"],
+                self.dataset_info["validation_dataframe"],
+                self.dataset_info["test_dataframe"],
             )
 
             QMessageBox.information(
                 self,
                 "Экспорт завершён",
                 "Датасет успешно экспортирован.\n\n"
-                f"Всего записей: {len(self.dataset)}\n"
-                f"Обучающая выборка: {result['train_count']}\n"
-                f"Тестовая выборка: {result['test_count']}\n\n"
-                f"Полный датасет:\n{result['full']}\n\n"
-                f"Обучающая выборка:\n{result['train']}\n\n"
-                f"Тестовая выборка:\n{result['test']}",
+                f"Полный датасет:\n{paths['dataset']}\n\n"
+                f"Train:\n{paths['train']}\n\n"
+                f"Validation:\n{paths['validation']}\n\n"
+                f"Test:\n{paths['test']}\n\n"
+                f"Информация о разделении:\n{paths['info']}",
             )
 
         except Exception as error:
             QMessageBox.critical(
                 self,
                 "Ошибка экспорта",
-                str(error),
-            )
-
-        finally:
-            self.export_button.setEnabled(
-                len(self.dataset) >= 2
-            )
-
-    # ==========================================
-    # ЗАПУСК ОБУЧЕНИЯ В ОТДЕЛЬНОМ ПОТОКЕ
-    # ==========================================
-
-    def train_model(self):
-        if self.training_thread is not None:
-            return
-
-        self.train_button.setEnabled(False)
-        self.build_button.setEnabled(False)
-        self.export_button.setEnabled(False)
-        self.save_model_button.setEnabled(False)
-
-        self.training_progress.show()
-
-        self.metrics_table.setRowCount(0)
-
-        self.metrics_label.setText(
-            "Подготовка данных и обучение модели..."
-        )
-
-        self.training_status.setText(
-            "Выполняется подготовка датасета. "
-            "Не закрывайте приложение."
-        )
-
-        self.result_label.setText(
-            "Обучение выполняется в фоновом потоке."
-        )
-
-        self.training_thread = DatasetTrainingWorker(self)
-
-        self.training_thread.completed.connect(
-            self.on_training_completed
-        )
-
-        self.training_thread.failed.connect(
-            self.on_training_failed
-        )
-
-        self.training_thread.finished.connect(
-            self.on_training_thread_finished
-        )
-
-        self.training_thread.start()
-
-    # ==========================================
-    # УСПЕШНОЕ ЗАВЕРШЕНИЕ ОБУЧЕНИЯ
-    # ==========================================
-
-    def on_training_completed(
-        self,
-        builder,
-        dataset,
-        trainer,
-        metrics,
-    ):
-        self.builder = builder
-        self.dataset = dataset
-        self.trainer = trainer
-
-        self.update_statistics()
-        self.update_table()
-        self.show_metrics(metrics)
-
-        self.save_model_button.setEnabled(True)
-
-        self.training_status.setText(
-            "Обучение успешно завершено.\n"
-            f"Всего записей: {len(dataset)}"
-        )
-
-        self.result_label.setText(
-            "Модель обучена и готова к сохранению."
-        )
-
-    # ==========================================
-    # ОШИБКА ОБУЧЕНИЯ
-    # ==========================================
-
-    def on_training_failed(self, error_message):
-        self.save_model_button.setEnabled(False)
-
-        self.training_status.setText(
-            "Не удалось обучить модель."
-        )
-
-        self.result_label.setText(
-            "Во время обучения произошла ошибка."
-        )
-
-        QMessageBox.critical(
-            self,
-            "Ошибка обучения",
-            error_message,
-        )
-
-    # ==========================================
-    # ЗАВЕРШЕНИЕ ПОТОКА
-    # ==========================================
-
-    def on_training_thread_finished(self):
-        self.training_thread = None
-
-        self.training_progress.hide()
-
-        self.train_button.setEnabled(True)
-        self.build_button.setEnabled(True)
-
-        self.export_button.setEnabled(
-            len(self.dataset) >= 2
-        )
-
-        if self.trainer.model is None:
-            self.save_model_button.setEnabled(False)
-
-    # ==========================================
-    # ОТОБРАЖЕНИЕ МЕТРИК
-    # ==========================================
-
-    def show_metrics(self, metrics):
-        self.metrics_label.setText(
-            "Общие показатели качества:\n"
-            f"Accuracy: {metrics['accuracy']:.3f}\n"
-            f"Precision (micro): {metrics['precision_micro']:.3f}\n"
-            f"Recall (micro): {metrics['recall_micro']:.3f}\n"
-            f"F1-score (micro): {metrics['f1_micro']:.3f}\n"
-            f"Precision (macro): {metrics['precision_macro']:.3f}\n"
-            f"Recall (macro): {metrics['recall_macro']:.3f}\n"
-            f"F1-score (macro): {metrics['f1_macro']:.3f}"
-        )
-
-        faults = metrics["fault_metrics"]
-
-        self.metrics_table.setRowCount(
-            len(faults)
-        )
-
-        for row_index, fault_data in enumerate(
-            faults.values()
-        ):
-            values = [
-                fault_data["label"],
-                f"{fault_data['precision']:.3f}",
-                f"{fault_data['recall']:.3f}",
-                f"{fault_data['f1']:.3f}",
-            ]
-
-            for column_index, value in enumerate(values):
-                self.metrics_table.setItem(
-                    row_index,
-                    column_index,
-                    QTableWidgetItem(str(value)),
-                )
-
-        self.metrics_table.resizeColumnsToContents()
-
-    # ==========================================
-    # СОХРАНЕНИЕ МОДЕЛИ
-    # ==========================================
-
-    def save_model(self):
-        if self.trainer.model is None:
-            QMessageBox.information(
-                self,
-                "Сохранение модели",
-                "Сначала обучите модель.",
-            )
-            return
-
-        file_path, _ = QFileDialog.getSaveFileName(
-            self,
-            "Сохранить обученную модель",
-            "cnc_fault_detection.joblib",
-            "Модель машинного обучения (*.joblib)",
-        )
-
-        if not file_path:
-            return
-
-        if not file_path.lower().endswith(".joblib"):
-            file_path += ".joblib"
-
-        try:
-            destination = self.trainer.save_model(
-                file_path
-            )
-
-            QMessageBox.information(
-                self,
-                "Модель сохранена",
-                f"Обученная модель сохранена:\n{destination}",
-            )
-
-        except Exception as error:
-            QMessageBox.critical(
-                self,
-                "Ошибка сохранения",
                 str(error),
             )

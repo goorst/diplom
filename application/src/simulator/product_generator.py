@@ -21,6 +21,10 @@ class ProductGenerator:
     экспериментальной симуляционной моделью.
     Ее коэффициенты не являются физически откалиброванными
     характеристиками станка.
+
+    Суммарное технологическое смещение нормируется на сумму
+    абсолютных коэффициентов влияния. Поэтому его абсолютная
+    величина не превышает process_effect_strength.
     """
 
     DEFAULT_PROCESS_RANGES = {
@@ -67,7 +71,7 @@ class ProductGenerator:
 
         self.process_effect_strength = max(
             0.0,
-            float(process_effect_strength),
+            min(1.0, float(process_effect_strength)),
         )
 
         self.controlled_parameters = [
@@ -157,10 +161,6 @@ class ProductGenerator:
     # ---------------------------------------------------------
 
     def generate_process_parameters(self):
-        """
-        Генерирует набор технологических параметров.
-        """
-
         result = {}
 
         for name, limits in self.process_ranges.items():
@@ -214,7 +214,7 @@ class ProductGenerator:
         return normalized
 
     # ---------------------------------------------------------
-    # МОДЕЛЬ ВЛИЯНИЯ ТЕХНОЛОГИЧЕСКИХ ПАРАМЕТРОВ
+    # СТАБИЛЬНЫЕ КОЭФФИЦИЕНТЫ ВЛИЯНИЯ
     # ---------------------------------------------------------
 
     @staticmethod
@@ -244,13 +244,26 @@ class ProductGenerator:
 
         return (normalized * 2.0) - 1.0
 
+    # ---------------------------------------------------------
+    # МОДЕЛЬ ВЛИЯНИЯ ТЕХНОЛОГИЧЕСКИХ ПАРАМЕТРОВ
+    # ---------------------------------------------------------
+
     def _get_process_effect(
         self,
         parameter,
         process_parameters,
     ):
         """
-        Рассчитывает смещение характеристики.
+        Рассчитывает нормированное технологическое смещение.
+
+        Формула:
+
+            effect = SUM(coefficient_i * normalized_i)
+                     / SUM(ABS(coefficient_i))
+                     * process_effect_strength
+
+        Абсолютная величина effect не превышает
+        process_effect_strength.
 
         Результат выражен в долях ширины допуска.
         """
@@ -274,6 +287,7 @@ class ProductGenerator:
             return 0.0
 
         weighted_effect = 0.0
+        coefficient_sum = 0.0
 
         for process_name, process_value in normalized.items():
             coefficient = self._get_stable_coefficient(
@@ -285,12 +299,24 @@ class ProductGenerator:
                 coefficient * process_value
             )
 
+            coefficient_sum += abs(coefficient)
+
+        if coefficient_sum <= 1e-12:
+            return 0.0
+
         effect = (
-            weighted_effect
-            / math.sqrt(len(normalized))
+            weighted_effect / coefficient_sum
         )
 
-        return effect * self.process_effect_strength
+        effect *= self.process_effect_strength
+
+        return max(
+            -self.process_effect_strength,
+            min(
+                self.process_effect_strength,
+                effect,
+            ),
+        )
 
     # ---------------------------------------------------------
     # НОМИНАЛЬНЫЕ ЗНАЧЕНИЯ И ДОПУСКИ
@@ -332,8 +358,6 @@ class ProductGenerator:
 
         Если задана только одна граница, используется
         номинальное значение.
-
-        Номинал в номенклатуре при этом не изменяется.
         """
 
         minimum = self._to_float(
@@ -453,10 +477,6 @@ class ProductGenerator:
             center,
             sigma,
         )
-
-        # Не обрезаем базовое значение по допускам.
-        # Выход за границы будет определяться фактическим
-        # результатом генерации и QualityChecker.
 
         # -----------------------------------------------------
         # 2. Влияние технологических параметров

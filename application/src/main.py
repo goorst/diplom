@@ -16,6 +16,7 @@ from application.src.core.measurement_logger import MeasurementLogger
 from application.src.gui.products_page import ProductsPage
 from application.src.gui.quality_page import QualityPage
 from application.src.gui.conveyor_page import ConveyorPage
+from application.src.gui.dataset_page import DatasetPage
 
 
 DARK_THEME = """
@@ -197,7 +198,6 @@ class MainWindow(QMainWindow):
         self.resize(1400, 850)
         self.setMinimumSize(1000, 650)
 
-        # Общие менеджеры данных.
         self.product_manager = ProductManager()
         self.document_manager = DocumentManager()
         self.measurement_logger = MeasurementLogger()
@@ -227,7 +227,16 @@ class MainWindow(QMainWindow):
             "Контроль качества"
         )
 
-        # 3. Конвейер.
+        # 3. Обучение ML-моделей.
+        # Аналитика теперь находится внутри DatasetPage.
+        self.dataset_page = DatasetPage()
+
+        self.tabs.addTab(
+            self.dataset_page,
+            "Обучение ML-моделей"
+        )
+
+        # 4. Конвейер.
         self.conveyor_page = ConveyorPage(
             product_manager=self.product_manager,
             measurement_logger=self.measurement_logger,
@@ -245,7 +254,7 @@ class MainWindow(QMainWindow):
         )
 
     def closeEvent(self, event):
-        # Останавливаем конвейер перед закрытием приложения.
+
         if hasattr(self, "conveyor_page"):
             if self.conveyor_page.timer.isActive():
                 self.conveyor_page.stop_conveyor()

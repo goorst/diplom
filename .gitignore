@@ -1,4 +1,14 @@
 .venv/
 venv/
+
+# База данных и результаты измерений
+data/quality/*.db
+data/quality/*.csv
+data/quality/*.json
+
+# Обученные ML-модели
+data/model/*.joblib
+
+# Кэш Python
 __pycache__/
-*.py[cod]
+*.pyc
