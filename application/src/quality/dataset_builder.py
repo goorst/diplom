@@ -1,4 +1,3 @@
-
 import json
 import math
 import random
@@ -17,10 +16,15 @@ class DatasetBuilder:
 
     Признаки:
     - product_id;
-    - measurement__* (числовые измерения готового изделия).
+    - measurement__*.
 
-    Разделение выполняется по experiment_id.
-    Эксперименты не разделяются между выборками.
+    Целевая переменная:
+    - GOOD = 0;
+    - DEFECT = 1.
+
+    Разделение выполняется исключительно по experiment_id.
+    Все записи одного эксперимента остаются в одной выборке,
+    даже если эксперимент включает несколько номенклатур.
     """
 
     def __init__(
@@ -52,7 +56,9 @@ class DatasetBuilder:
         self.split_candidates = int(split_candidates)
 
         if not 0 < self.test_size < 1:
-            raise ValueError("test_size должен находиться между 0 и 1.")
+            raise ValueError(
+                "test_size должен находиться между 0 и 1."
+            )
 
         if not 0 < self.validation_size < 1:
             raise ValueError(
@@ -65,14 +71,15 @@ class DatasetBuilder:
             )
 
         if self.split_candidates < 1:
-            raise ValueError("split_candidates должен быть больше 0.")
+            raise ValueError(
+                "split_candidates должен быть больше 0."
+            )
 
         self.dataset = None
         self.train_dataset = None
         self.validation_dataset = None
         self.test_dataset = None
 
-        # Идентификатор конкретной версии датасета.
         self.dataset_id = None
 
     # ---------------------------------------------------------
@@ -81,6 +88,14 @@ class DatasetBuilder:
 
     @staticmethod
     def _parse_json(value):
+        """
+        Разбирает JSON-строку, если она содержит словарь.
+        Для остальных типов возвращает пустой словарь.
+        """
+
+        if isinstance(value, dict):
+            return value
+
         if isinstance(value, str):
             try:
                 parsed = json.loads(value)
@@ -88,26 +103,164 @@ class DatasetBuilder:
             except (json.JSONDecodeError, TypeError):
                 return {}
 
-        if isinstance(value, dict):
-            return value
-
         return {}
 
     @staticmethod
+    def _parse_json_value(value):
+        """
+        Разбирает JSON-строку любого поддерживаемого типа:
+        словарь, список, число, строка и т. д.
+        """
+
+        if not isinstance(value, str):
+            return value
+
+        normalized = value.strip()
+
+        if not normalized:
+            return None
+
+        try:
+            return json.loads(normalized)
+        except (json.JSONDecodeError, TypeError):
+            return value
+
+    @staticmethod
+    def _normalize_identifier(value):
+        """
+        Нормализует идентификаторы.
+
+        None, NaN, pd.NA, пустая строка и строка из пробелов
+        рассматриваются как отсутствующий идентификатор.
+        """
+
+        if value is None:
+            return None
+
+        try:
+            if pd.isna(value):
+                return None
+        except (TypeError, ValueError):
+            pass
+
+        normalized = str(value).strip()
+
+        return normalized if normalized else None
+
+    @staticmethod
     def _to_float(value):
+        """Преобразует значение в конечное число."""
+
         if value is None or isinstance(value, bool):
             return None
 
         try:
-            number = float(str(value).strip().replace(",", "."))
+            if pd.isna(value):
+                return None
+        except (TypeError, ValueError):
+            pass
+
+        try:
+            number = float(
+                str(value).strip().replace(",", ".")
+            )
 
             if math.isfinite(number):
                 return number
 
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, OverflowError):
             pass
 
         return None
+
+    @staticmethod
+    def _to_bool(value):
+        """
+        Безопасно преобразует значение в bool.
+
+        NaN, None и pd.NA не считаются истинными значениями.
+        """
+
+        if value is None:
+            return False
+
+        try:
+            if pd.isna(value):
+                return False
+        except (TypeError, ValueError):
+            pass
+
+        if isinstance(value, bool):
+            return value
+
+        if isinstance(value, (int, float)):
+            return value != 0
+
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+
+            if normalized in (
+                "1",
+                "true",
+                "yes",
+                "y",
+                "да",
+            ):
+                return True
+
+            if normalized in (
+                "0",
+                "false",
+                "no",
+                "n",
+                "нет",
+                "",
+                "none",
+                "null",
+            ):
+                return False
+
+        return False
+
+    @staticmethod
+    def _has_payload(value):
+        """
+        Проверяет наличие содержимого в поле с искусственными
+        дефектами или изменёнными параметрами.
+
+        Поддерживает:
+        - списки;
+        - словари;
+        - JSON-строки;
+        - обычные непустые строки.
+        """
+
+        value = DatasetBuilder._parse_json_value(value)
+
+        if value is None:
+            return False
+
+        if isinstance(value, bool):
+            return value
+
+        if isinstance(value, (int, float)):
+            return value != 0
+
+        if isinstance(value, (list, dict, tuple, set)):
+            return len(value) > 0
+
+        if isinstance(value, str):
+            return value.strip().lower() not in (
+                "",
+                "none",
+                "null",
+                "false",
+                "0",
+                "[]",
+                "{}",
+            )
+
+        return False
 
     @staticmethod
     def _get_numeric_measurements(measurements):
@@ -119,6 +272,7 @@ class DatasetBuilder:
             return result
 
         for name, raw_value in measurements.items():
+
             if isinstance(raw_value, dict):
                 value = raw_value.get("value")
             else:
@@ -131,6 +285,17 @@ class DatasetBuilder:
 
         return result
 
+    @staticmethod
+    def _get_class_counts(dataframe):
+        return {
+            "good": int(
+                (dataframe["target"] == 0).sum()
+            ),
+            "defect": int(
+                (dataframe["target"] == 1).sum()
+            ),
+        }
+
     def load_records(self):
         records = self.measurement_logger.get_all_records(
             limit=1000000
@@ -139,23 +304,12 @@ class DatasetBuilder:
         return records or []
 
     def _get_saved_paths(self):
-        """Возвращает пути к сохранённым файлам датасета."""
-
         return {
             "dataset": self.output_dir / "dataset.csv",
             "train": self.output_dir / "train.csv",
             "validation": self.output_dir / "validation.csv",
             "test": self.output_dir / "test.csv",
             "info": self.output_dir / "split_info.json",
-        }
-
-    @staticmethod
-    def _get_class_counts(dataframe):
-        """Возвращает количество GOOD и DEFECT."""
-
-        return {
-            "good": int((dataframe["target"] == 0).sum()),
-            "defect": int((dataframe["target"] == 1).sum()),
         }
 
     def _build_dataset_info(
@@ -166,13 +320,6 @@ class DatasetBuilder:
         test,
         paths,
     ):
-        """
-        Формирует структуру dataset_info.
-
-        Используется как при создании нового датасета,
-        так и при загрузке ранее сохранённого.
-        """
-
         measurement_columns = [
             column
             for column in dataframe.columns
@@ -208,10 +355,10 @@ class DatasetBuilder:
             "products": int(
                 dataframe["product_id"].nunique()
             ),
+
             "features": len(measurement_columns) + 1,
             "measurement_features": measurement_columns,
 
-            # Сохраняем ключ для совместимости со старым кодом GUI.
             "process_features": [],
 
             "good": total_classes["good"],
@@ -238,6 +385,121 @@ class DatasetBuilder:
         }
 
     # ---------------------------------------------------------
+    # ПРОВЕРКА СОХРАНЁННЫХ ДАННЫХ
+    # ---------------------------------------------------------
+
+    @staticmethod
+    def _validate_dataframe(
+        dataframe,
+        name,
+        require_both_classes=False,
+    ):
+        if dataframe.empty:
+            raise ValueError(
+                f"Файл {name}.csv содержит пустой датасет."
+            )
+
+        required_columns = {
+            "experiment_id",
+            "product_id",
+            "target",
+        }
+
+        missing_columns = (
+            required_columns - set(dataframe.columns)
+        )
+
+        if missing_columns:
+            raise ValueError(
+                f"В файле {name}.csv отсутствуют обязательные "
+                f"колонки: {', '.join(sorted(missing_columns))}."
+            )
+
+        dataframe["experiment_id"] = (
+            dataframe["experiment_id"]
+            .map(DatasetBuilder._normalize_identifier)
+        )
+
+        dataframe["product_id"] = (
+            dataframe["product_id"]
+            .map(DatasetBuilder._normalize_identifier)
+        )
+
+        if dataframe[
+            ["experiment_id", "product_id"]
+        ].isnull().any().any():
+            raise ValueError(
+                f"В файле {name}.csv обнаружены пустые идентификаторы."
+            )
+
+        numeric_target = pd.to_numeric(
+            dataframe["target"],
+            errors="raise",
+        )
+
+        if not numeric_target.isin([0, 1]).all():
+            raise ValueError(
+                f"В файле {name}.csv обнаружены недопустимые "
+                "значения target. Допустимы только 0 и 1."
+            )
+
+        dataframe["target"] = numeric_target.astype(int)
+
+        measurement_columns = [
+            column
+            for column in dataframe.columns
+            if column.startswith("measurement__")
+        ]
+
+        if not measurement_columns:
+            raise ValueError(
+                f"В файле {name}.csv отсутствуют признаки measurement__*."
+            )
+
+        for column in measurement_columns:
+
+            original_values = dataframe[column]
+
+            numeric_values = pd.to_numeric(
+                original_values,
+                errors="coerce",
+            )
+
+            # Проверяем, что непустые исходные значения
+            # действительно удалось преобразовать в числа.
+            invalid_values = (
+                original_values.notna()
+                & numeric_values.isna()
+            )
+
+            if invalid_values.any():
+                raise ValueError(
+                    f"В файле {name}.csv признак {column} "
+                    "содержит нечисловые значения."
+                )
+
+            # NaN допускаются: разные номенклатуры могут
+            # иметь разные наборы измерительных параметров.
+            finite_values = numeric_values.dropna()
+
+            if not finite_values.map(
+                lambda value: math.isfinite(float(value))
+            ).all():
+                raise ValueError(
+                    f"В файле {name}.csv признак {column} "
+                    "содержит бесконечные значения."
+                )
+
+            dataframe[column] = numeric_values.astype(float)
+
+        if require_both_classes:
+            if set(dataframe["target"].unique()) != {0, 1}:
+                raise ValueError(
+                    f"В выборке {name} должны присутствовать "
+                    "оба класса: GOOD и DEFECT."
+                )
+
+    # ---------------------------------------------------------
     # ЗАГРУЗКА СОХРАНЁННОГО ДАТАСЕТА
     # ---------------------------------------------------------
 
@@ -246,15 +508,11 @@ class DatasetBuilder:
         Загружает ранее сформированный датасет из CSV.
 
         Повторное формирование датасета и обращение к базе
-        измерений для этого не требуются.
-
-        Если отсутствуют необходимые файлы или обнаружены
-        ошибки целостности, возвращает None.
+        измерений не требуются.
         """
 
         paths = self._get_saved_paths()
 
-        # Все пять файлов должны существовать.
         missing_files = [
             str(path)
             for path in paths.values()
@@ -263,7 +521,8 @@ class DatasetBuilder:
 
         if missing_files:
             print(
-                "\nСохранённый датасет не найден или сохранён не полностью."
+                "\nСохранённый датасет не найден "
+                "или сохранён не полностью."
             )
 
             for path in missing_files:
@@ -311,80 +570,15 @@ class DatasetBuilder:
                 "test": test,
             }
 
-            required_columns = {
-                "experiment_id",
-                "product_id",
-                "target",
-            }
-
-            # Проверка обязательных колонок и непустых выборок.
             for name, current_dataframe in dataframes.items():
-
-                if current_dataframe.empty:
-                    raise ValueError(
-                        f"Файл {name}.csv содержит пустой датасет."
-                    )
-
-                missing_columns = (
-                    required_columns
-                    - set(current_dataframe.columns)
+                self._validate_dataframe(
+                    current_dataframe,
+                    name,
+                    require_both_classes=(
+                        name in ("dataset", "train", "validation")
+                    ),
                 )
 
-                if missing_columns:
-                    raise ValueError(
-                        f"В файле {name}.csv отсутствуют обязательные "
-                        f"колонки: {', '.join(sorted(missing_columns))}."
-                    )
-
-                if current_dataframe[
-                    ["experiment_id", "product_id", "target"]
-                ].isnull().any().any():
-                    raise ValueError(
-                        f"В файле {name}.csv обнаружены пропуски "
-                        "в обязательных колонках."
-                    )
-
-                # Проверяем, что target содержит только 0 и 1.
-                target_values = set(
-                    pd.to_numeric(
-                        current_dataframe["target"],
-                        errors="raise",
-                    ).unique().tolist()
-                )
-
-                if not target_values.issubset({0, 1}):
-                    raise ValueError(
-                        f"В файле {name}.csv обнаружены "
-                        "недопустимые значения target."
-                    )
-
-                current_dataframe["target"] = (
-                    pd.to_numeric(
-                        current_dataframe["target"],
-                        errors="raise",
-                    ).astype(int)
-                )
-
-            # В полном датасете должны присутствовать оба класса.
-            if set(dataframe["target"].unique()) != {0, 1}:
-                raise ValueError(
-                    "В сохранённом датасете должны присутствовать "
-                    "оба класса: GOOD и DEFECT."
-                )
-
-            # Все три выборки должны содержать оба класса.
-            for name, current_dataframe in (
-                ("train", train),
-                ("validation", validation),
-                ("test", test),
-            ):
-                if set(current_dataframe["target"].unique()) != {0, 1}:
-                    raise ValueError(
-                        f"В выборке {name} отсутствует один из классов."
-                    )
-
-            # Проверка, что состав колонок выборок соответствует
-            # полному датасету.
             expected_columns = set(dataframe.columns)
 
             for name, current_dataframe in (
@@ -394,21 +588,20 @@ class DatasetBuilder:
             ):
                 if set(current_dataframe.columns) != expected_columns:
                     raise ValueError(
-                        f"Набор колонок в {name}.csv не совпадает "
-                        "с dataset.csv."
+                        f"Набор колонок в {name}.csv "
+                        "не совпадает с dataset.csv."
                     )
 
-            # Проверка отсутствия пересечения experiment_id.
             train_experiments = set(
-                train["experiment_id"].astype(str).unique()
+                train["experiment_id"].unique()
             )
 
             validation_experiments = set(
-                validation["experiment_id"].astype(str).unique()
+                validation["experiment_id"].unique()
             )
 
             test_experiments = set(
-                test["experiment_id"].astype(str).unique()
+                test["experiment_id"].unique()
             )
 
             if train_experiments & validation_experiments:
@@ -429,10 +622,8 @@ class DatasetBuilder:
                     "между Validation и Test."
                 )
 
-            # Все эксперименты полного датасета должны находиться
-            # ровно в одной из трёх выборок.
             all_experiments = set(
-                dataframe["experiment_id"].astype(str).unique()
+                dataframe["experiment_id"].unique()
             )
 
             combined_experiments = (
@@ -443,20 +634,21 @@ class DatasetBuilder:
 
             if combined_experiments != all_experiments:
                 raise ValueError(
-                    "Состав experiment_id в выборках не соответствует "
-                    "полному датасету."
+                    "Состав experiment_id в выборках "
+                    "не соответствует полному датасету."
                 )
 
-            # Проверка, что строки выборок в сумме соответствуют
-            # полному датасету.
-            if len(train) + len(validation) + len(test) != len(dataframe):
+            if (
+                len(train)
+                + len(validation)
+                + len(test)
+                != len(dataframe)
+            ):
                 raise ValueError(
-                    "Количество записей в выборках не соответствует "
-                    "количеству записей полного датасета."
+                    "Количество записей в выборках "
+                    "не соответствует полному датасету."
                 )
 
-            # Проверяем, что данные выборок действительно содержатся
-            # в полном датасете.
             combined = pd.concat(
                 [train, validation, test],
                 ignore_index=True,
@@ -491,15 +683,13 @@ class DatasetBuilder:
                     check_dtype=False,
                     check_exact=False,
                 )
+
             except AssertionError as error:
                 raise ValueError(
                     "Содержимое выборок не соответствует "
                     "полному датасету."
                 ) from error
 
-            # Для старых датасетов без dataset_id оставляем None.
-            # Это не позволит ошибочно связать их с результатами
-            # обучения, созданными для другой версии датасета.
             saved_dataset_id = info.get("dataset_id")
 
             if saved_dataset_id is not None:
@@ -510,7 +700,6 @@ class DatasetBuilder:
 
             self.dataset_id = saved_dataset_id
 
-            # Восстанавливаем состояние объекта.
             self.dataset = dataframe
             self.train_dataset = train
             self.validation_dataset = validation
@@ -524,16 +713,24 @@ class DatasetBuilder:
                 paths,
             )
 
-            print("\n======= ЗАГРУЖЕН СОХРАНЁННЫЙ ДАТАСЕТ =======")
-            print(f"Dataset ID: {self.dataset_id or 'отсутствует'}")
+            print(
+                "\n======= ЗАГРУЖЕН СОХРАНЁННЫЙ ДАТАСЕТ ======="
+            )
+
+            print(
+                f"Dataset ID: {self.dataset_id or 'отсутствует'}"
+            )
+
             print(f"Всего записей: {len(dataframe)}")
             print(f"Train: {len(train)}")
             print(f"Validation: {len(validation)}")
             print(f"Test: {len(test)}")
+
             print(
                 f"Экспериментов: "
                 f"{dataframe['experiment_id'].nunique()}"
             )
+
             print(
                 f"Изделий: {dataframe['product_id'].nunique()}"
             )
@@ -568,12 +765,13 @@ class DatasetBuilder:
     # ---------------------------------------------------------
 
     def prepare_dataset(self, records):
-        """Формирует строки датасета из фактических измерений изделий."""
+        """Формирует строки датасета из измерений готовых изделий."""
 
         rows = []
 
         counters = {
             "total": 0,
+            "invalid_records": 0,
             "unknown": 0,
             "without_experiment_id": 0,
             "without_product_id": 0,
@@ -586,118 +784,212 @@ class DatasetBuilder:
             counters["total"] += 1
 
             if not isinstance(record, dict):
+                counters["invalid_records"] += 1
                 continue
 
-            nested_result = self._parse_json(record.get("result"))
+            nested_result = self._parse_json(
+                record.get("result")
+            )
 
             status = (
                 record.get("status")
                 or nested_result.get("status")
                 or "UNKNOWN"
             )
+
             status = str(status).strip().upper()
 
             if status not in ("GOOD", "DEFECT"):
                 counters["unknown"] += 1
                 continue
 
-            simulated_defect = record.get(
-                "simulated_defect",
-                nested_result.get("simulated_defect", False),
+            # -------------------------------------------------
+            # ИСКЛЮЧЕНИЕ ИСКУССТВЕННЫХ ДЕФЕКТОВ
+            # -------------------------------------------------
+
+            top_level_simulated = self._to_bool(
+                record.get("simulated_defect", False)
             )
-            if isinstance(simulated_defect, str):
-                simulated_defect = (
-                    simulated_defect.strip().lower()
-                    in ("1", "true", "yes", "y")
+
+            nested_simulated = self._to_bool(
+                nested_result.get("simulated_defect", False)
+            )
+
+            injected_defects = (
+                record.get("injected_defects")
+                or nested_result.get("injected_defects")
+            )
+
+            simulated_parameters = (
+                record.get("simulated_defective_parameters")
+                or nested_result.get(
+                    "simulated_defective_parameters"
                 )
-            if bool(simulated_defect):
+            )
+
+            has_injected_defects = self._has_payload(
+                injected_defects
+            )
+
+            has_simulated_parameters = self._has_payload(
+                simulated_parameters
+            )
+
+            if (
+                top_level_simulated
+                or nested_simulated
+                or has_injected_defects
+                or has_simulated_parameters
+            ):
                 counters["simulated_defects"] += 1
                 continue
 
-            experiment_id = (
+            # -------------------------------------------------
+            # ИДЕНТИФИКАТОРЫ
+            # -------------------------------------------------
+
+            experiment_id = self._normalize_identifier(
                 record.get("experiment_id")
-                or nested_result.get("experiment_id")
             )
-            if not experiment_id:
+
+            if experiment_id is None:
+                experiment_id = self._normalize_identifier(
+                    nested_result.get("experiment_id")
+                )
+
+            if experiment_id is None:
                 counters["without_experiment_id"] += 1
                 continue
 
-            product_id = (
-                record.get("product_id")
-                or nested_result.get("product_id")
-            )
+            product_id = record.get("product_id")
+
+            if product_id is None:
+                product_id = nested_result.get("product_id")
+
+            product_id = self._normalize_identifier(product_id)
+
             if product_id is None:
                 counters["without_product_id"] += 1
                 continue
 
-            # MeasurementLogger возвращает measurements отдельным полем,
-            # а исходный полный результат также содержит measurements.
+            # -------------------------------------------------
+            # ИЗМЕРЕНИЯ
+            # -------------------------------------------------
+
             measurements = record.get("measurements")
-            if not isinstance(measurements, dict) or not measurements:
-                measurements = nested_result.get("measurements", {})
+
+            if (
+                not isinstance(measurements, dict)
+                or not measurements
+            ):
+                measurements = nested_result.get(
+                    "measurements",
+                    {},
+                )
+
             measurements = self._parse_json(measurements)
 
-            measurement_features = self._get_numeric_measurements(
-                measurements
+            measurement_features = (
+                self._get_numeric_measurements(measurements)
             )
+
             if not measurement_features:
                 counters["without_measurements"] += 1
                 continue
 
+            # -------------------------------------------------
+            # ДОПОЛНИТЕЛЬНЫЕ ДАННЫЕ
+            # -------------------------------------------------
+
             product_name = (
                 nested_result.get("product_name")
                 or record.get("product_name")
-                or str(product_id)
+                or product_id
+            )
+
+            run_id = self._normalize_identifier(
+                record.get("run_id")
+            )
+
+            if run_id is None:
+                run_id = self._normalize_identifier(
+                    nested_result.get("run_id")
+                )
+
+            item_id = (
+                record.get("item_id")
+                or nested_result.get("item_id")
+                or ""
             )
 
             row = {
-                "experiment_id": str(experiment_id),
-                "run_id": (
-                    record.get("run_id")
-                    or nested_result.get("run_id")
-                    or ""
-                ),
-                "item_id": (
-                    record.get("item_id")
-                    or nested_result.get("item_id")
-                    or ""
-                ),
-                "product_id": str(product_id),
+                "experiment_id": experiment_id,
+                "run_id": run_id or "",
+                "item_id": str(item_id),
+                "product_id": product_id,
                 "product_name": str(product_name),
             }
+
             row.update(measurement_features)
-            row["target"] = 0 if status == "GOOD" else 1
+
+            row["target"] = (
+                0 if status == "GOOD" else 1
+            )
 
             rows.append(row)
             counters["accepted"] += 1
 
+        # -----------------------------------------------------
+        # СТАТИСТИКА ФИЛЬТРАЦИИ
+        # -----------------------------------------------------
+
         print("\n======= ФИЛЬТРАЦИЯ ЗАПИСЕЙ =======")
+
         print(f"Всего записей: {counters['total']}")
         print(f"Принято записей: {counters['accepted']}")
+        print(f"Некорректных записей: {counters['invalid_records']}")
         print(f"UNKNOWN: {counters['unknown']}")
-        print(f"Без experiment_id: {counters['without_experiment_id']}")
-        print(f"Без product_id: {counters['without_product_id']}")
-        print(f"Без числовых измерений: {counters['without_measurements']}")
-        print(f"С искусственными дефектами: {counters['simulated_defects']}")
+
+        print(
+            f"Без experiment_id: "
+            f"{counters['without_experiment_id']}"
+        )
+
+        print(
+            f"Без product_id: "
+            f"{counters['without_product_id']}"
+        )
+
+        print(
+            f"Без числовых измерений: "
+            f"{counters['without_measurements']}"
+        )
+
+        print(
+            f"С искусственными дефектами: "
+            f"{counters['simulated_defects']}"
+        )
 
         if not rows:
             raise ValueError(
-                "Не удалось сформировать датасет. Не найдены записи "
-                "GOOD/DEFECT с числовыми измерениями и без искусственно "
-                "внесённых дефектов."
+                "Не удалось сформировать датасет. "
+                "Не найдены записи GOOD/DEFECT с числовыми "
+                "измерениями и без искусственно внесённых дефектов."
             )
 
         dataframe = pd.DataFrame(rows)
+
         measurement_columns = [
-            column for column in dataframe.columns
+            column
+            for column in dataframe.columns
             if column.startswith("measurement__")
         ]
 
         if not measurement_columns:
-            raise ValueError("В датасете отсутствуют признаки measurement__*.")
+            raise ValueError(
+                "В датасете отсутствуют признаки measurement__*."
+            )
 
-        # У разных изделий наборы характеристик различаются. Пропуски
-        # сохраняются как NaN и обрабатываются внутри sklearn Pipeline.
         dataframe = dataframe.dropna(
             subset=measurement_columns,
             how="all",
@@ -705,16 +997,54 @@ class DatasetBuilder:
 
         if dataframe.empty:
             raise ValueError(
-                "После проверки числовых измерений датасет оказался пустым."
+                "После проверки числовых измерений "
+                "датасет оказался пустым."
             )
 
+        # Проверяем конечность всех числовых измерений.
+        for column in measurement_columns:
+
+            numeric_values = pd.to_numeric(
+                dataframe[column],
+                errors="coerce",
+            )
+
+            valid_values = numeric_values.dropna()
+
+            if not valid_values.map(
+                lambda value: math.isfinite(float(value))
+            ).all():
+                raise ValueError(
+                    f"Признак {column} содержит бесконечные значения."
+                )
+
+            dataframe[column] = numeric_values
+
         if dataframe["target"].nunique() < 2:
-            raise ValueError("В датасете присутствует только один класс.")
+            raise ValueError(
+                "В датасете присутствует только один класс."
+            )
+
+        # product_id хранится как строковый категориальный
+        # идентификатор, а не как количественная величина.
+        dataframe["product_id"] = (
+            dataframe["product_id"].astype(str)
+        )
 
         print("\n======= СОСТАВ ПРИЗНАКОВ ИЗМЕРЕНИЙ =======")
+
         for column in measurement_columns:
             print(column)
-        print(f"\nВсего признаков измерений: {len(measurement_columns)}")
+
+        print(
+            f"\nВсего признаков измерений: "
+            f"{len(measurement_columns)}"
+        )
+
+        print(
+            f"Всего признаков модели: "
+            f"{len(measurement_columns) + 1}"
+        )
 
         return dataframe
 
@@ -727,13 +1057,18 @@ class DatasetBuilder:
         result = {}
 
         for product_id, group in dataframe.groupby("product_id"):
+
             result[str(product_id)] = {
                 "experiments": int(
                     group["experiment_id"].nunique()
                 ),
                 "records": int(len(group)),
-                "good": int((group["target"] == 0).sum()),
-                "defect": int((group["target"] == 1).sum()),
+                "good": int(
+                    (group["target"] == 0).sum()
+                ),
+                "defect": int(
+                    (group["target"] == 1).sum()
+                ),
             }
 
         return result
@@ -741,23 +1076,43 @@ class DatasetBuilder:
     @staticmethod
     def _get_experiment_statistics(dataframe):
         """
-        Формирует статистику каждой независимой группы.
+        Формирует статистику глобально по experiment_id.
+
+        Один эксперимент может включать несколько изделий.
+        Поэтому группировка по product_id здесь не используется.
         """
 
-        result = {}
+        result = []
 
-        grouped = dataframe.groupby(
-            ["product_id", "experiment_id"]
-        )
+        for experiment_id, group in dataframe.groupby(
+            "experiment_id",
+            sort=False,
+        ):
+            products = {}
 
-        for (product_id, experiment_id), group in grouped:
-            result.setdefault(str(product_id), [])
+            for product_id, product_group in group.groupby(
+                "product_id"
+            ):
+                products[str(product_id)] = {
+                    "records": int(len(product_group)),
+                    "good": int(
+                        (product_group["target"] == 0).sum()
+                    ),
+                    "defect": int(
+                        (product_group["target"] == 1).sum()
+                    ),
+                }
 
-            result[str(product_id)].append({
+            result.append({
                 "experiment_id": str(experiment_id),
                 "records": int(len(group)),
-                "good": int((group["target"] == 0).sum()),
-                "defect": int((group["target"] == 1).sum()),
+                "good": int(
+                    (group["target"] == 0).sum()
+                ),
+                "defect": int(
+                    (group["target"] == 1).sum()
+                ),
+                "products": products,
             })
 
         return result
@@ -772,172 +1127,170 @@ class DatasetBuilder:
         rng,
     ):
         """
-        Распределяет целые эксперименты с учетом:
-        - количества записей;
-        - количества GOOD;
-        - количества DEFECT;
-        - количества независимых экспериментов.
+        Распределяет целые эксперименты между тремя выборками.
 
-        Ни один experiment_id не разделяется между выборками.
+        Эксперимент рассматривается как единая группа,
+        независимо от количества номенклатур внутри него.
         """
-
-        assignment = {
-            "train": set(),
-            "validation": set(),
-            "test": set(),
-        }
 
         names = ("train", "validation", "test")
 
+        assignment = {
+            name: set()
+            for name in names
+        }
+
+        groups = [
+            dict(group)
+            for group in experiment_statistics
+        ]
+
+        rng.shuffle(groups)
+
+        groups.sort(
+            key=lambda group: (
+                group["records"],
+                group["defect"],
+                rng.random(),
+            ),
+            reverse=True,
+        )
+
+        total_records = sum(
+            group["records"]
+            for group in groups
+        )
+
+        total_good = sum(
+            group["good"]
+            for group in groups
+        )
+
+        total_defect = sum(
+            group["defect"]
+            for group in groups
+        )
+
         ratios = {
-            "train": 1.0 - self.validation_size - self.test_size,
+            "train": (
+                1.0
+                - self.validation_size
+                - self.test_size
+            ),
             "validation": self.validation_size,
             "test": self.test_size,
         }
 
-        for product_id, experiments in experiment_statistics.items():
+        targets = {
+            name: {
+                "records": total_records * ratios[name],
+                "good": total_good * ratios[name],
+                "defect": total_defect * ratios[name],
+            }
+            for name in names
+        }
 
-            groups = [dict(group) for group in experiments]
+        current = {
+            name: {
+                "records": 0,
+                "good": 0,
+                "defect": 0,
+            }
+            for name in names
+        }
 
-            if not groups:
-                continue
+        def calculate_cost(projected):
+            score = 0.0
 
-            total_records = sum(g["records"] for g in groups)
-            total_good = sum(g["good"] for g in groups)
-            total_defect = sum(g["defect"] for g in groups)
-
-            total_experiments = len(groups)
-
-            # Целевые значения для каждого изделия.
-            targets = {
-                name: {
-                    "records": total_records * ratios[name],
-                    "good": total_good * ratios[name],
-                    "defect": total_defect * ratios[name],
-                    "experiments": total_experiments * ratios[name],
-                }
-                for name in names
+            scales = {
+                "records": max(total_records, 1),
+                "good": max(total_good, 1),
+                "defect": max(total_defect, 1),
             }
 
-            # Перемешивание используется для получения
-            # различных кандидатов при одинаковых характеристиках.
-            rng.shuffle(groups)
-
-            # Сначала рассматриваем крупные и информативные группы.
-            # Небольшой случайный коэффициент изменяет порядок
-            # между кандидатами.
-            groups.sort(
-                key=lambda g: (
-                    g["records"]
-                    + 2.0 * g["defect"]
-                    + rng.random() * max(g["records"], 1) * 0.05
-                ),
-                reverse=True,
-            )
-
-            bins = {
-                name: []
-                for name in names
+            weights = {
+                "records": 1.0,
+                "good": 1.0,
+                "defect": 2.5,
             }
-
-            current = {
-                name: {
-                    "records": 0,
-                    "good": 0,
-                    "defect": 0,
-                    "experiments": 0,
-                }
-                for name in names
-            }
-
-            def calculate_cost(projected):
-                """
-                Оценивает отклонение от целевого состава.
-
-                DEFECT получает больший вес, поскольку этот класс
-                менее представлен и особенно важен для задачи.
-                """
-
-                cost = 0.0
-
-                scales = {
-                    "records": max(total_records, 1),
-                    "good": max(total_good, 1),
-                    "defect": max(total_defect, 1),
-                    "experiments": max(total_experiments, 1),
-                }
-
-                weights = {
-                    "records": 1.0,
-                    "good": 1.0,
-                    "defect": 3.0,
-                    "experiments": 0.5,
-                }
-
-                for name in names:
-                    for metric in scales:
-                        difference = (
-                            projected[name][metric]
-                            - targets[name][metric]
-                        ) / scales[metric]
-
-                        cost += weights[metric] * difference ** 2
-
-                return cost
-
-            for index, group in enumerate(groups):
-
-                remaining = len(groups) - index
-
-                # Если осталось ровно столько экспериментов,
-                # сколько пустых частей, назначаем по одному
-                # эксперименту в каждую пустую часть.
-                empty_bins = [
-                    name
-                    for name in names
-                    if not bins[name]
-                ]
-
-                if remaining == len(empty_bins) and empty_bins:
-                    destinations = empty_bins
-                else:
-                    destinations = list(names)
-
-                best_destination = None
-                best_cost = float("inf")
-
-                for destination in destinations:
-
-                    projected = {
-                        name: dict(current[name])
-                        for name in names
-                    }
-
-                    projected[destination]["records"] += group["records"]
-                    projected[destination]["good"] += group["good"]
-                    projected[destination]["defect"] += group["defect"]
-                    projected[destination]["experiments"] += 1
-
-                    cost = calculate_cost(projected)
-
-                    # Случайный небольшой фактор разрешает равенство
-                    # между несколькими вариантами.
-                    cost += rng.random() * 0.00001
-
-                    if cost < best_cost:
-                        best_cost = cost
-                        best_destination = destination
-
-                bins[best_destination].append(group)
-
-                current[best_destination]["records"] += group["records"]
-                current[best_destination]["good"] += group["good"]
-                current[best_destination]["defect"] += group["defect"]
-                current[best_destination]["experiments"] += 1
 
             for name in names:
-                for group in bins[name]:
-                    assignment[name].add(group["experiment_id"])
+                for metric in scales:
+
+                    difference = (
+                        projected[name][metric]
+                        - targets[name][metric]
+                    ) / scales[metric]
+
+                    score += (
+                        weights[metric]
+                        * difference ** 2
+                    )
+
+            return score
+
+        for index, group in enumerate(groups):
+
+            remaining = len(groups) - index
+
+            empty_bins = [
+                name
+                for name in names
+                if not assignment[name]
+            ]
+
+            if remaining == len(empty_bins):
+                destinations = empty_bins
+            else:
+                destinations = list(names)
+
+            best_destination = None
+            best_cost = float("inf")
+
+            for destination in destinations:
+
+                projected = {
+                    name: dict(current[name])
+                    for name in names
+                }
+
+                projected[destination]["records"] += (
+                    group["records"]
+                )
+
+                projected[destination]["good"] += (
+                    group["good"]
+                )
+
+                projected[destination]["defect"] += (
+                    group["defect"]
+                )
+
+                cost = calculate_cost(projected)
+
+                # Небольшой случайный компонент позволяет
+                # получать разные варианты распределения.
+                cost += rng.random() * 0.0001
+
+                if cost < best_cost:
+                    best_cost = cost
+                    best_destination = destination
+
+            assignment[best_destination].add(
+                group["experiment_id"]
+            )
+
+            current[best_destination]["records"] += (
+                group["records"]
+            )
+
+            current[best_destination]["good"] += (
+                group["good"]
+            )
+
+            current[best_destination]["defect"] += (
+                group["defect"]
+            )
 
         return assignment
 
@@ -953,14 +1306,17 @@ class DatasetBuilder:
         test,
     ):
         """
-        Оценка качества группового разделения.
+        Оценивает качество разделения.
 
-        Учитывает:
-        - пропорции размеров выборок;
-        - распределение GOOD/DEFECT;
-        - распределение классов по изделиям;
+        Учитываются:
+        - размеры выборок;
+        - баланс классов;
+        - распределение номенклатур;
+        - распределение классов внутри номенклатур;
         - количество независимых экспериментов;
-        - количество экспериментов, содержащих каждый класс.
+        - представленность номенклатур в выборках.
+
+        Чем меньше итоговая оценка, тем лучше разделение.
         """
 
         subsets = {
@@ -973,18 +1329,34 @@ class DatasetBuilder:
             return float("inf")
 
         ratios = {
-            "train": 1.0 - self.validation_size - self.test_size,
+            "train": (
+                1.0
+                - self.validation_size
+                - self.test_size
+            ),
             "validation": self.validation_size,
             "test": self.test_size,
         }
 
         score = 0.0
 
-        # ---------------------------------------------------------
-        # 1. Общие размеры выборок
-        # ---------------------------------------------------------
-
         total_records = len(dataframe)
+
+        total_good = int(
+            (dataframe["target"] == 0).sum()
+        )
+
+        total_defect = int(
+            (dataframe["target"] == 1).sum()
+        )
+
+        total_experiments = int(
+            dataframe["experiment_id"].nunique()
+        )
+
+        # -----------------------------------------------------
+        # 1. ОБЩИЙ РАЗМЕР ВЫБОРОК
+        # -----------------------------------------------------
 
         for name, subset in subsets.items():
 
@@ -993,12 +1365,9 @@ class DatasetBuilder:
 
             score += 100 * (actual - expected) ** 2
 
-        # ---------------------------------------------------------
-        # 2. Общее распределение GOOD / DEFECT
-        # ---------------------------------------------------------
-
-        total_good = int((dataframe["target"] == 0).sum())
-        total_defect = int((dataframe["target"] == 1).sum())
+        # -----------------------------------------------------
+        # 2. БАЛАНС КЛАССОВ
+        # -----------------------------------------------------
 
         for name, subset in subsets.items():
 
@@ -1020,19 +1389,47 @@ class DatasetBuilder:
                     actual - expected
                 ) / total_class
 
-                weight = 3.0 if class_value == 1 else 1.0
+                weight = (
+                    3.0
+                    if class_value == 1
+                    else 1.0
+                )
 
-                score += weight * 100 * difference ** 2
+                score += (
+                    weight
+                    * 100
+                    * difference ** 2
+                )
 
-                if actual == 0:
-                    score += 100 if name == "train" else 30
+        # -----------------------------------------------------
+        # 3. РАСПРЕДЕЛЕНИЕ КОЛИЧЕСТВА ЭКСПЕРИМЕНТОВ
+        # -----------------------------------------------------
 
-        # ---------------------------------------------------------
-        # 3. Распределение каждого изделия
-        # ---------------------------------------------------------
+        for name, subset in subsets.items():
 
-        for product_id, original in dataframe.groupby("product_id"):
+            actual_experiments = int(
+                subset["experiment_id"].nunique()
+            )
 
+            expected_experiments = (
+                total_experiments * ratios[name]
+            )
+
+            difference = (
+                actual_experiments - expected_experiments
+            ) / max(total_experiments, 1)
+
+            # Вес ниже, чем у количества записей:
+            # эксперименты могут существенно различаться по размеру.
+            score += 20 * difference ** 2
+
+        # -----------------------------------------------------
+        # 4. ПРЕДСТАВЛЕННОСТЬ НОМЕНКЛАТУР
+        # -----------------------------------------------------
+
+        for product_id, original in dataframe.groupby(
+            "product_id"
+        ):
             original_records = len(original)
 
             original_good = int(
@@ -1043,14 +1440,8 @@ class DatasetBuilder:
                 (original["target"] == 1).sum()
             )
 
-            original_experiments = (
+            original_experiments = int(
                 original["experiment_id"].nunique()
-            )
-
-            class_experiments = (
-                original.groupby("target")["experiment_id"]
-                .nunique()
-                .to_dict()
             )
 
             for name, subset in subsets.items():
@@ -1061,17 +1452,18 @@ class DatasetBuilder:
 
                 if part.empty:
 
-                    if name == "train":
-                        score += 100
+                    # Если номенклатура присутствует минимум
+                    # в трёх независимых экспериментах, её
+                    # отсутствие в одной из выборок нежелательно.
+                    if original_experiments >= 3:
+                        score += 250
 
-                    elif original_experiments >= 3:
-                        score += 30
+                    # Если независимых экспериментов меньше трёх,
+                    # полное покрытие всех выборок невозможно.
+                    else:
+                        score += 20
 
                     continue
-
-                # -------------------------------------------------
-                # 3.1. Размер изделия в выборке
-                # -------------------------------------------------
 
                 actual_records = len(part)
 
@@ -1083,11 +1475,10 @@ class DatasetBuilder:
                     actual_records - expected_records
                 ) / max(original_records, 1)
 
-                score += 1000 * record_difference ** 2
-
-                # -------------------------------------------------
-                # 3.2. Количество GOOD
-                # -------------------------------------------------
+                score += (
+                    100
+                    * record_difference ** 2
+                )
 
                 if original_good > 0:
 
@@ -1103,11 +1494,7 @@ class DatasetBuilder:
                         actual_good - expected_good
                     ) / original_good
 
-                    score += 50 * difference ** 2
-
-                # -------------------------------------------------
-                # 3.3. Количество DEFECT
-                # -------------------------------------------------
+                    score += 30 * difference ** 2
 
                 if original_defect > 0:
 
@@ -1123,71 +1510,24 @@ class DatasetBuilder:
                         actual_defect - expected_defect
                     ) / original_defect
 
-                    score += 150 * difference ** 2
+                    score += 60 * difference ** 2
 
-                    if actual_defect == 0:
-                        score += 40
-
-                # -------------------------------------------------
-                # 3.4. Независимые эксперименты каждого класса
-                # -------------------------------------------------
-
-                for class_value in (0, 1):
-
-                    available = int(
-                        class_experiments.get(class_value, 0)
-                    )
-
-                    if available == 0:
-                        continue
-
-                    class_part = part[
-                        part["target"] == class_value
-                    ]
-
-                    actual_experiments = (
-                        class_part["experiment_id"].nunique()
-                    )
-
-                    expected_experiments = (
-                        available * ratios[name]
-                    )
-
-                    difference = (
-                        actual_experiments - expected_experiments
-                    ) / available
-
-                    weight = 100 if class_value == 1 else 30
-
-                    score += weight * difference ** 2
-
-                    # Train должен иметь возможность обучаться
-                    # на каждом доступном классе.
-                    if name == "train" and actual_experiments == 0:
-                        score += 200
-
-                    # При наличии достаточного количества
-                    # независимых экспериментов проверяемые
-                    # выборки также должны содержать класс.
-                    if (
-                        name in ("validation", "test")
-                        and available >= 3
-                        and actual_experiments == 0
-                    ):
-                        score += 100
-
-        # ---------------------------------------------------------
-        # 4. Проверка наличия классов в целом
-        # ---------------------------------------------------------
+        # -----------------------------------------------------
+        # 5. НАЛИЧИЕ КЛАССОВ
+        # -----------------------------------------------------
 
         for name, subset in subsets.items():
 
-            if subset["target"].nunique() < 2:
+            if subset["target"].nunique() == 2:
+                continue
 
-                if name == "train":
-                    score += 1000
-                else:
-                    score += 200
+            if name == "train":
+                score += 1000
+
+            elif name == "validation":
+                score += 1000
+
+            # Test допускает наличие только одного класса.
 
         return float(score)
 
@@ -1201,29 +1541,42 @@ class DatasetBuilder:
                 "Нельзя разделить пустой датасет."
             )
 
-        # ---------------------------------------------------------
-        # 1. ПРОВЕРКА ЭКСПЕРИМЕНТОВ
-        # ---------------------------------------------------------
+        dataframe = dataframe.copy()
 
-        products_per_experiment = (
-            dataframe.groupby("experiment_id")["product_id"]
-            .nunique()
+        dataframe["experiment_id"] = (
+            dataframe["experiment_id"]
+            .map(self._normalize_identifier)
         )
 
-        mixed = products_per_experiment[
-            products_per_experiment > 1
-        ]
+        dataframe["product_id"] = (
+            dataframe["product_id"]
+            .map(self._normalize_identifier)
+        )
 
-        if not mixed.empty:
+        if dataframe[
+            ["experiment_id", "product_id"]
+        ].isnull().any().any():
             raise ValueError(
-                "Обнаружены experiment_id, содержащие записи "
-                "нескольких изделий: "
-                + ", ".join(
-                    mixed.index.astype(str).tolist()[:10]
-                )
+                "Для группового разделения все записи должны "
+                "содержать experiment_id и product_id."
             )
 
-        statistics = self._get_product_statistics(dataframe)
+        numeric_target = pd.to_numeric(
+            dataframe["target"],
+            errors="raise",
+        )
+
+        if not numeric_target.isin([0, 1]).all():
+            raise ValueError(
+                "target должен содержать только значения 0 и 1."
+            )
+
+        dataframe["target"] = numeric_target.astype(int)
+
+        if dataframe["target"].nunique() != 2:
+            raise ValueError(
+                "Для формирования датасета необходимы оба класса."
+            )
 
         experiment_statistics = (
             self._get_experiment_statistics(dataframe)
@@ -1233,66 +1586,95 @@ class DatasetBuilder:
             "\n======= ДЕТАЛЬНАЯ СТАТИСТИКА ЭКСПЕРИМЕНТОВ ======="
         )
 
-        for product_id, groups in experiment_statistics.items():
-            print(f"\nИзделие {product_id}:")
-
-            statistics_table = pd.DataFrame(groups)
+        for group in experiment_statistics:
 
             print(
-                statistics_table[
-                    [
-                        "experiment_id",
-                        "records",
-                        "good",
-                        "defect",
-                    ]
-                ].to_string(index=False)
+                f"\nЭксперимент: {group['experiment_id']}"
             )
+
+            print(
+                f"Записей: {group['records']}, "
+                f"GOOD: {group['good']}, "
+                f"DEFECT: {group['defect']}"
+            )
+
+            print("Номенклатуры:")
+
+            for product_id, stats in group["products"].items():
+
+                print(
+                    f"  Изделие {product_id}: "
+                    f"{stats['records']} записей, "
+                    f"GOOD {stats['good']}, "
+                    f"DEFECT {stats['defect']}"
+                )
+
+        total_experiments = len(experiment_statistics)
 
         print(
-            "\n======= НЕЗАВИСИМЫЕ ЭКСПЕРИМЕНТЫ ПО ИЗДЕЛИЯМ ======="
+            "\n======= ОБЩАЯ СТАТИСТИКА ======="
         )
 
-        for product_id, stats in statistics.items():
-            print(
-                f"Изделие {product_id}: "
-                f"экспериментов {stats['experiments']}, "
-                f"записей {stats['records']}, "
-                f"GOOD {stats['good']}, "
-                f"DEFECT {stats['defect']}"
-            )
+        print(
+            f"Независимых экспериментов: "
+            f"{total_experiments}"
+        )
 
-        # ---------------------------------------------------------
-        # 2. ПОДГОТОВКА ГРУПП
-        # ---------------------------------------------------------
+        print(
+            f"Записей: {len(dataframe)}"
+        )
+
+        print(
+            f"Номенклатур: "
+            f"{dataframe['product_id'].nunique()}"
+        )
+
+        if total_experiments < 3:
+            raise ValueError(
+                "Для разделения на Train, Validation и Test "
+                "необходимо минимум три независимых experiment_id. "
+                "Нельзя разделять один эксперимент между выборками."
+            )
 
         rng = random.Random(self.random_state)
 
         all_experiments = set(
-            dataframe["experiment_id"].astype(str).unique()
+            dataframe["experiment_id"].unique()
         )
 
-        all_products = set(
-            dataframe["product_id"].astype(str).unique()
-        )
-
-        experiment_to_product = (
-            dataframe[
-                ["experiment_id", "product_id"]
-            ]
-            .drop_duplicates()
-            .set_index("experiment_id")["product_id"]
-            .astype(str)
+        # Сколько независимых экспериментов содержит каждая номенклатура.
+        product_experiment_counts = (
+            dataframe.groupby("product_id")["experiment_id"]
+            .nunique()
             .to_dict()
         )
 
-        # ---------------------------------------------------------
-        # 3. ПРОВЕРКА КАНДИДАТА
-        # ---------------------------------------------------------
+        print(
+            "\n======= ДОСТУПНОСТЬ НОМЕНКЛАТУР ======="
+        )
+
+        for product_id, count in sorted(
+            product_experiment_counts.items(),
+            key=lambda item: str(item[0]),
+        ):
+            if count >= 3:
+                status = (
+                    "может быть представлена во всех трёх выборках"
+                )
+            else:
+                status = (
+                    "недостаточно независимых экспериментов "
+                    "для полного покрытия"
+                )
+
+            print(
+                f"Изделие {product_id}: "
+                f"{count} экспериментов — {status}"
+            )
 
         def build_subsets(assignment):
             masks = {
-                name: dataframe["experiment_id"].astype(str).isin(ids)
+                name: dataframe["experiment_id"].isin(ids)
                 for name, ids in assignment.items()
             }
 
@@ -1302,13 +1684,18 @@ class DatasetBuilder:
             }
 
         def validate_assignment(assignment):
-            names = ("train", "validation", "test")
+            names = (
+                "train",
+                "validation",
+                "test",
+            )
 
-            # Каждая часть должна содержать эксперименты.
-            if any(not assignment[name] for name in names):
+            if any(
+                not assignment[name]
+                for name in names
+            ):
                 return False
 
-            # Все эксперименты должны использоваться ровно один раз.
             combined = (
                 assignment["train"]
                 | assignment["validation"]
@@ -1319,32 +1706,38 @@ class DatasetBuilder:
                 return False
 
             if (
-                assignment["train"] & assignment["validation"]
-                or assignment["train"] & assignment["test"]
-                or assignment["validation"] & assignment["test"]
+                assignment["train"]
+                & assignment["validation"]
+            ):
+                return False
+
+            if (
+                assignment["train"]
+                & assignment["test"]
+            ):
+                return False
+
+            if (
+                assignment["validation"]
+                & assignment["test"]
             ):
                 return False
 
             subsets = build_subsets(assignment)
 
-            for subset in subsets.values():
+            if any(
+                subset.empty
+                for subset in subsets.values()
+            ):
+                return False
 
-                if subset.empty:
-                    return False
+            # Train и Validation обязательно содержат оба класса.
+            # Test может содержать только один класс.
+            if subsets["train"]["target"].nunique() < 2:
+                return False
 
-                # В каждой выборке должны присутствовать
-                # все изделия.
-                products = set(
-                    subset["product_id"].astype(str).unique()
-                )
-
-                if products != all_products:
-                    return False
-
-                # В каждой выборке должны присутствовать
-                # оба класса.
-                if subset["target"].nunique() < 2:
-                    return False
+            if subsets["validation"]["target"].nunique() < 2:
+                return False
 
             return True
 
@@ -1358,17 +1751,22 @@ class DatasetBuilder:
                 subsets["test"],
             )
 
-        # ---------------------------------------------------------
-        # 4. ПОИСК ЛУЧШЕГО НАЧАЛЬНОГО РАЗДЕЛЕНИЯ
-        # ---------------------------------------------------------
+        # -----------------------------------------------------
+        # ПОИСК ЛУЧШЕГО РАЗДЕЛЕНИЯ
+        # -----------------------------------------------------
 
         best_assignment = None
         best_score = float("inf")
 
-        print("\n======= ПОИСК НАЧАЛЬНОГО РАЗДЕЛЕНИЯ =======")
+        print(
+            "\n======= ПОИСК РАЗДЕЛЕНИЯ ======="
+        )
 
-        for candidate_number in range(self.split_candidates):
+        valid_candidates = 0
 
+        for candidate_number in range(
+            self.split_candidates
+        ):
             assignment = self._generate_candidate_assignment(
                 experiment_statistics,
                 rng,
@@ -1376,6 +1774,8 @@ class DatasetBuilder:
 
             if not validate_assignment(assignment):
                 continue
+
+            valid_candidates += 1
 
             score = calculate_score(assignment)
 
@@ -1391,191 +1791,41 @@ class DatasetBuilder:
             raise ValueError(
                 "Не удалось сформировать корректное разделение. "
                 "Проверь количество независимых экспериментов "
-                "и распределение классов."
+                "и распределение GOOD/DEFECT между ними. "
+                "Train и Validation должны содержать оба класса."
             )
 
         print(
-            f"Лучший начальный результат: {best_score:.4f}"
+            f"Проверено вариантов: {self.split_candidates}"
         )
-
-        # ---------------------------------------------------------
-        # 5. ЛОКАЛЬНАЯ ОПТИМИЗАЦИЯ
-        # ---------------------------------------------------------
-
-        print("\n======= ЛОКАЛЬНАЯ ОПТИМИЗАЦИЯ =======")
-
-        current_assignment = {
-            name: set(ids)
-            for name, ids in best_assignment.items()
-        }
-
-        current_score = best_score
-
-        optimized_assignment = {
-            name: set(ids)
-            for name, ids in best_assignment.items()
-        }
-
-        optimized_score = best_score
-
-        names = ("train", "validation", "test")
-
-        optimization_iterations = 3000
-
-        accepted_moves = 0
-        improved_moves = 0
-
-        for iteration in range(optimization_iterations):
-
-            candidate = {
-                name: set(ids)
-                for name, ids in current_assignment.items()
-            }
-
-            # Случайно выбираем операцию:
-            # перенос одного эксперимента или обмен двух.
-            operation = rng.choice(("move", "swap"))
-
-            if operation == "move":
-
-                source = rng.choice(names)
-
-                destinations = [
-                    name
-                    for name in names
-                    if name != source
-                ]
-
-                destination = rng.choice(destinations)
-
-                if not candidate[source]:
-                    continue
-
-                experiment_id = rng.choice(
-                    tuple(candidate[source])
-                )
-
-                product_id = experiment_to_product[
-                    experiment_id
-                ]
-
-                # Не удаляем последнее изделие из исходной части.
-                source_product_experiments = [
-                    exp_id
-                    for exp_id in candidate[source]
-                    if experiment_to_product[exp_id] == product_id
-                ]
-
-                if len(source_product_experiments) <= 1:
-                    continue
-
-                candidate[source].remove(experiment_id)
-                candidate[destination].add(experiment_id)
-
-            else:
-
-                first, second = rng.sample(names, 2)
-
-                if not candidate[first] or not candidate[second]:
-                    continue
-
-                first_experiment = rng.choice(
-                    tuple(candidate[first])
-                )
-
-                second_experiment = rng.choice(
-                    tuple(candidate[second])
-                )
-
-                candidate[first].remove(first_experiment)
-                candidate[second].remove(second_experiment)
-
-                candidate[first].add(second_experiment)
-                candidate[second].add(first_experiment)
-
-            # Проверяем ограничения до вычисления оценки.
-            if not validate_assignment(candidate):
-                continue
-
-            candidate_score = calculate_score(candidate)
-
-            difference = candidate_score - current_score
-
-            # Температура постепенно уменьшается.
-            # Это позволяет в начале выходить из локальных
-            # минимумов, а ближе к концу закреплять улучшения.
-            progress = iteration / optimization_iterations
-
-            temperature = max(
-                0.01,
-                0.25 * (1.0 - progress),
-            )
-
-            accept = (
-                difference < 0
-                or rng.random() < math.exp(
-                    -difference / temperature
-                )
-            )
-
-            if accept:
-                current_assignment = {
-                    name: set(ids)
-                    for name, ids in candidate.items()
-                }
-
-                current_score = candidate_score
-                accepted_moves += 1
-
-            if candidate_score < optimized_score:
-                optimized_score = candidate_score
-
-                optimized_assignment = {
-                    name: set(ids)
-                    for name, ids in candidate.items()
-                }
-
-                improved_moves += 1
 
         print(
-            f"Количество итераций: {optimization_iterations}"
-        )
-        print(
-            f"Принято изменений: {accepted_moves}"
-        )
-        print(
-            f"Найдено улучшений: {improved_moves}"
-        )
-        print(
-            f"Начальная оценка: {best_score:.4f}"
-        )
-        print(
-            f"Итоговая оценка: {optimized_score:.4f}"
+            f"Допустимых вариантов: {valid_candidates}"
         )
 
-        # ---------------------------------------------------------
-        # 6. ФОРМИРОВАНИЕ ИТОГОВЫХ ВЫБОРОК
-        # ---------------------------------------------------------
+        print(
+            f"Лучшая оценка разделения: {best_score:.4f}"
+        )
 
-        if not validate_assignment(optimized_assignment):
+        # -----------------------------------------------------
+        # ФОРМИРОВАНИЕ ВЫБОРОК
+        # -----------------------------------------------------
+
+        if not validate_assignment(best_assignment):
             raise RuntimeError(
-                "После оптимизации нарушены ограничения разделения."
+                "Нарушены ограничения группового разделения."
             )
 
-        subsets = build_subsets(optimized_assignment)
+        subsets = build_subsets(best_assignment)
 
         train = subsets["train"]
         validation = subsets["validation"]
         test = subsets["test"]
 
-        # ---------------------------------------------------------
-        # 7. ФИНАЛЬНАЯ ПРОВЕРКА УТЕЧЕК
-        # ---------------------------------------------------------
-
         group_sets = [
-            set(train["experiment_id"].astype(str)),
-            set(validation["experiment_id"].astype(str)),
-            set(test["experiment_id"].astype(str)),
+            set(train["experiment_id"].unique()),
+            set(validation["experiment_id"].unique()),
+            set(test["experiment_id"].unique()),
         ]
 
         if (
@@ -1587,11 +1837,72 @@ class DatasetBuilder:
                 "Обнаружена утечка experiment_id между выборками."
             )
 
-        # ---------------------------------------------------------
-        # 8. ВЫВОД СТАТИСТИКИ
-        # ---------------------------------------------------------
+        if (
+            group_sets[0]
+            | group_sets[1]
+            | group_sets[2]
+        ) != all_experiments:
+            raise RuntimeError(
+                "Не все эксперименты включены в выборки."
+            )
 
-        print("\n======= РЕЗУЛЬТАТ РАЗДЕЛЕНИЯ =======")
+        # -----------------------------------------------------
+        # ПРОВЕРКА ПРЕДСТАВЛЕННОСТИ НОМЕНКЛАТУР
+        # -----------------------------------------------------
+
+        print(
+            "\n======= ПРОВЕРКА ПРЕДСТАВЛЕННОСТИ НОМЕНКЛАТУР ======="
+        )
+
+        for product_id, experiment_count in sorted(
+            product_experiment_counts.items(),
+            key=lambda item: str(item[0]),
+        ):
+            product_presence = {}
+
+            for name, subset in (
+                ("Train", train),
+                ("Validation", validation),
+                ("Test", test),
+            ):
+                product_presence[name] = bool(
+                    (
+                        subset["product_id"] == product_id
+                    ).any()
+                )
+
+            missing = [
+                name
+                for name, present in product_presence.items()
+                if not present
+            ]
+
+            if not missing:
+                print(
+                    f"Изделие {product_id}: "
+                    "представлено во всех выборках."
+                )
+
+            elif experiment_count >= 3:
+                print(
+                    f"ВНИМАНИЕ: изделие {product_id} "
+                    f"отсутствует в выборках: {', '.join(missing)}."
+                )
+
+            else:
+                print(
+                    f"Изделие {product_id}: "
+                    f"полное покрытие невозможно гарантировать "
+                    f"({experiment_count} независимых эксперимента)."
+                )
+
+        # -----------------------------------------------------
+        # РЕЗУЛЬТАТ
+        # -----------------------------------------------------
+
+        print(
+            "\n======= РЕЗУЛЬТАТ РАЗДЕЛЕНИЯ ======="
+        )
 
         total_records = len(dataframe)
 
@@ -1600,8 +1911,9 @@ class DatasetBuilder:
             ("Validation", validation),
             ("Test", test),
         ):
-
-            percentage = len(subset) / total_records * 100
+            percentage = (
+                len(subset) / total_records * 100
+            )
 
             print(
                 f"\n{name}: "
@@ -1626,7 +1938,7 @@ class DatasetBuilder:
 
         print(
             f"\nИтоговая оценка разделения: "
-            f"{optimized_score:.4f}"
+            f"{best_score:.4f}"
         )
 
         return train, validation, test
@@ -1649,8 +1961,6 @@ class DatasetBuilder:
 
         paths = self._get_saved_paths()
 
-        # Каждое новое формирование датасета получает
-        # собственный уникальный идентификатор.
         self.dataset_id = str(uuid4())
 
         for key, subset in (
@@ -1673,29 +1983,47 @@ class DatasetBuilder:
 
         info = {
             "dataset_id": self.dataset_id,
-            "dataset_type": "predictive_finished_product_measurements",
+
+            "dataset_type": (
+                "predictive_finished_product_measurements"
+            ),
+
             "prediction_description": (
                 "Классификация качества готового изделия "
                 "по числовым измерениям его характеристик"
             ),
+
             "total_records": len(dataframe),
             "train_records": len(train),
             "validation_records": len(validation),
             "test_records": len(test),
+
+            "total_experiments": int(
+                dataframe["experiment_id"].nunique()
+            ),
+
             "train_experiments": sorted(
-                train["experiment_id"].astype(str).unique().tolist()
+                train["experiment_id"].unique().tolist()
             ),
+
             "validation_experiments": sorted(
-                validation["experiment_id"].astype(str).unique().tolist()
+                validation["experiment_id"].unique().tolist()
             ),
+
             "test_experiments": sorted(
-                test["experiment_id"].astype(str).unique().tolist()
+                test["experiment_id"].unique().tolist()
             ),
-            "product_statistics": self._get_product_statistics(
-                dataframe
+
+            "product_statistics": (
+                self._get_product_statistics(dataframe)
             ),
+
             "measurement_features": measurement_columns,
-            "feature_columns": ["product_id"] + measurement_columns,
+
+            "feature_columns": (
+                ["product_id"] + measurement_columns
+            ),
+
             "excluded_features": [
                 "process_parameters",
                 "simulated_defect",
@@ -1704,12 +2032,16 @@ class DatasetBuilder:
                 "experiment_id",
                 "run_id",
                 "item_id",
+                "product_name",
             ],
+
             "target_column": "target",
+
             "target_classes": {
                 "GOOD": 0,
                 "DEFECT": 1,
             },
+
             "class_distribution": {
                 str(key): int(value)
                 for key, value in (
@@ -1719,14 +2051,22 @@ class DatasetBuilder:
                     .items()
                 )
             },
+
             "validation_size": self.validation_size,
             "test_size": self.test_size,
+
             "random_state": self.random_state,
             "split_candidates": self.split_candidates,
+
             "split_method": (
-                "Group split by experiment_id with "
-                "experiment-size and class balancing"
+                "Global group split by experiment_id. "
+                "All products belonging to the same experiment "
+                "remain in one subset. Candidate assignments "
+                "are evaluated using record counts, class balance, "
+                "product representation and experiment counts."
             ),
+
+            "test_allows_single_class": True,
         }
 
         with open(

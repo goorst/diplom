@@ -1,4 +1,3 @@
-
 import json
 import sqlite3
 
@@ -17,7 +16,14 @@ class MeasurementLogger:
         Решения контроллера и аналитические предупреждения
         мониторинга технологического процесса.
 
-    Рекомендации по корректировке процесса не используются.
+    experiment_id:
+        Идентификатор независимого эксперимента.
+        Формируется компонентом, управляющим симуляцией.
+
+    run_id:
+        Идентификатор запуска или сессии внутри эксперимента.
+
+    Журнал не генерирует experiment_id и run_id самостоятельно.
 
     Данные управляющих решений не включаются в датасет ML.
     """
@@ -59,7 +65,11 @@ class MeasurementLogger:
         return connection
 
     def initialize_database(self):
-        """Создаёт таблицы и выполняет миграции."""
+        """
+        Создаёт таблицы и выполняет необходимые миграции.
+
+        Существующие записи не удаляются и не изменяются.
+        """
 
         with self.get_connection() as connection:
 
@@ -93,10 +103,12 @@ class MeasurementLogger:
                     "ADD COLUMN injected_defects_json "
                     "TEXT NOT NULL DEFAULT '[]'"
                 ),
+
                 "experiment_id": (
                     "ALTER TABLE measurements "
                     "ADD COLUMN experiment_id TEXT"
                 ),
+
                 "run_id": (
                     "ALTER TABLE measurements "
                     "ADD COLUMN run_id TEXT"
@@ -104,13 +116,16 @@ class MeasurementLogger:
             }
 
             for column, sql in migrations.items():
+
                 if column not in existing_columns:
                     connection.execute(sql)
 
             # Отдельный журнал решений контроллера.
+            #
             # Старые столбцы recommendation_json и
             # process_warning_json сохраняются для совместимости
             # с существующей базой данных.
+
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS control_decisions (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -150,41 +165,49 @@ class MeasurementLogger:
                 idx_measurements_product_id
                 ON measurements(product_id)
                 """,
+
                 """
                 CREATE INDEX IF NOT EXISTS
                 idx_measurements_status
                 ON measurements(status)
                 """,
+
                 """
                 CREATE INDEX IF NOT EXISTS
                 idx_measurements_created_at
                 ON measurements(created_at)
                 """,
+
                 """
                 CREATE INDEX IF NOT EXISTS
                 idx_measurements_experiment_id
                 ON measurements(experiment_id)
                 """,
+
                 """
                 CREATE INDEX IF NOT EXISTS
                 idx_measurements_run_id
                 ON measurements(run_id)
                 """,
+
                 """
                 CREATE INDEX IF NOT EXISTS
                 idx_control_measurement_id
                 ON control_decisions(measurement_record_id)
                 """,
+
                 """
                 CREATE INDEX IF NOT EXISTS
                 idx_control_product_id
                 ON control_decisions(product_id)
                 """,
+
                 """
                 CREATE INDEX IF NOT EXISTS
                 idx_control_experiment_id
                 ON control_decisions(experiment_id)
                 """,
+
                 """
                 CREATE INDEX IF NOT EXISTS
                 idx_control_run_id
@@ -203,12 +226,126 @@ class MeasurementLogger:
 
     @staticmethod
     def _normalize_status(status):
-        status = str(status or "UNKNOWN").strip().upper()
+        status = str(
+            status or "UNKNOWN"
+        ).strip().upper()
 
-        if status not in ("GOOD", "DEFECT", "UNKNOWN"):
+        if status not in (
+            "GOOD",
+            "DEFECT",
+            "UNKNOWN",
+        ):
             return "UNKNOWN"
 
         return status
+
+    @staticmethod
+    def _normalize_identifier(value):
+        """
+        Нормализует experiment_id и run_id.
+
+        Пустые строки и строки из пробелов преобразуются в None.
+
+        Идентификаторы не генерируются автоматически.
+        """
+
+        if value is None:
+            return None
+
+        normalized = str(value).strip()
+
+        return normalized if normalized else None
+
+    @staticmethod
+    def _resolve_identifier(explicit_value, result_value):
+        """
+        Выбирает идентификатор из аргумента метода
+        или из словаря результата.
+
+        Приоритет:
+        1. Явно переданный непустой идентификатор.
+        2. Идентификатор из result.
+        3. None.
+
+        experiment_id и run_id не заменяют друг друга.
+        """
+
+        explicit_value = (
+            MeasurementLogger._normalize_identifier(
+                explicit_value
+            )
+        )
+
+        if explicit_value is not None:
+            return explicit_value
+
+        return MeasurementLogger._normalize_identifier(
+            result_value
+        )
+
+    @staticmethod
+    def _to_bool(value):
+        """
+        Безопасное преобразование значения в bool.
+
+        В частности, строка "false" не должна
+        интерпретироваться как True.
+        """
+
+        if isinstance(value, bool):
+            return value
+
+        if isinstance(value, (int, float)):
+            return value != 0
+
+        if isinstance(value, str):
+
+            normalized = value.strip().lower()
+
+            if normalized in (
+                "1",
+                "true",
+                "yes",
+                "y",
+            ):
+                return True
+
+            if normalized in (
+                "0",
+                "false",
+                "no",
+                "n",
+                "",
+            ):
+                return False
+
+        return False
+
+    @staticmethod
+    def _safe_json_loads(value, default=None):
+        if default is None:
+            default = {}
+
+        if value is None:
+            return default
+
+        if isinstance(value, (dict, list)):
+            return value
+
+        if not isinstance(value, str):
+            return default
+
+        if not value.strip():
+            return default
+
+        try:
+            return json.loads(value)
+
+        except (
+            json.JSONDecodeError,
+            TypeError,
+        ):
+            return default
 
     @staticmethod
     def _build_filters(
@@ -222,6 +359,18 @@ class MeasurementLogger:
         if product_id is not None:
             conditions.append("product_id = ?")
             values.append(product_id)
+
+        experiment_id = (
+            MeasurementLogger._normalize_identifier(
+                experiment_id
+            )
+        )
+
+        run_id = (
+            MeasurementLogger._normalize_identifier(
+                run_id
+            )
+        )
 
         if experiment_id is not None:
             conditions.append("experiment_id = ?")
@@ -250,6 +399,16 @@ class MeasurementLogger:
         experiment_id=None,
         run_id=None,
     ):
+        """
+        Сохраняет результат контроля готового изделия.
+
+        Идентификаторы эксперимента и запуска берутся
+        из аргументов метода либо из result.
+
+        Самостоятельная генерация идентификаторов
+        в MeasurementLogger не выполняется.
+        """
+
         if not isinstance(result, dict):
             raise TypeError(
                 "Результат контроля должен быть словарём."
@@ -265,15 +424,38 @@ class MeasurementLogger:
         if item_id is None:
             item_id = result.get("item_id")
 
-        if experiment_id is None:
-            experiment_id = result.get("experiment_id")
+        # -----------------------------------------------------
+        # Идентификаторы
+        # -----------------------------------------------------
 
-        if run_id is None:
-            run_id = result.get("run_id")
+        experiment_id = self._resolve_identifier(
+            experiment_id,
+            result.get("experiment_id"),
+        )
 
-        measurements = result.get("measurements", {})
-        defects = result.get("defects", [])
-        injected_defects = result.get("injected_defects", [])
+        run_id = self._resolve_identifier(
+            run_id,
+            result.get("run_id"),
+        )
+
+        # -----------------------------------------------------
+        # Измерения и дефекты
+        # -----------------------------------------------------
+
+        measurements = result.get(
+            "measurements",
+            {},
+        )
+
+        defects = result.get(
+            "defects",
+            [],
+        )
+
+        injected_defects = result.get(
+            "injected_defects",
+            [],
+        )
 
         if not isinstance(measurements, dict):
             raise TypeError(
@@ -286,6 +468,26 @@ class MeasurementLogger:
         if not isinstance(injected_defects, list):
             injected_defects = []
 
+        # -----------------------------------------------------
+        # Признак искусственного дефекта
+        # -----------------------------------------------------
+
+        simulated_defect = (
+            self._to_bool(simulated_defect)
+            or self._to_bool(
+                result.get("simulated_defect", False)
+            )
+        )
+
+        # Наличие явно внесённых искусственных дефектов
+        # также учитывается при формировании признака.
+        if injected_defects:
+            simulated_defect = True
+
+        # -----------------------------------------------------
+        # Статус и время
+        # -----------------------------------------------------
+
         status = self._normalize_status(
             result.get("status")
         )
@@ -293,19 +495,36 @@ class MeasurementLogger:
         created_at = (
             result.get("processed_at")
             or result.get("checked_at")
-            or datetime.now().isoformat(timespec="seconds")
+            or datetime.now().isoformat(
+                timespec="seconds"
+            )
         )
+
+        # -----------------------------------------------------
+        # Подготовка JSON результата
+        # -----------------------------------------------------
 
         result_to_save = dict(result)
 
         result_to_save.update({
             "status": status,
+
             "measurements": measurements,
+
             "defects": defects,
+
             "injected_defects": injected_defects,
+
+            "simulated_defect": simulated_defect,
+
             "experiment_id": experiment_id,
+
             "run_id": run_id,
         })
+
+        # -----------------------------------------------------
+        # Запись в SQLite
+        # -----------------------------------------------------
 
         with self.get_connection() as connection:
 
@@ -347,7 +566,7 @@ class MeasurementLogger:
                         ensure_ascii=False,
                     ),
 
-                    int(bool(simulated_defect)),
+                    int(simulated_defect),
 
                     json.dumps(
                         injected_defects,
@@ -355,7 +574,9 @@ class MeasurementLogger:
                     ),
 
                     experiment_id,
+
                     run_id,
+
                     created_at,
                 ),
             )
@@ -401,17 +622,33 @@ class MeasurementLogger:
                 "В управляющем решении отсутствует product_id."
             )
 
-        if experiment_id is None:
-            experiment_id = decision.get("experiment_id")
+        # -----------------------------------------------------
+        # Идентификаторы
+        # -----------------------------------------------------
 
-        if run_id is None:
-            run_id = decision.get("run_id")
+        experiment_id = self._resolve_identifier(
+            experiment_id,
+            decision.get("experiment_id"),
+        )
 
-        warning = decision.get("process_warning")
+        run_id = self._resolve_identifier(
+            run_id,
+            decision.get("run_id"),
+        )
+
+        # -----------------------------------------------------
+        # Остальные данные
+        # -----------------------------------------------------
+
+        warning = decision.get(
+            "process_warning"
+        )
 
         created_at = (
             decision.get("created_at")
-            or datetime.now().isoformat(timespec="seconds")
+            or datetime.now().isoformat(
+                timespec="seconds"
+            )
         )
 
         defect_probability = decision.get(
@@ -424,8 +661,28 @@ class MeasurementLogger:
                 if defect_probability is not None
                 else None
             )
-        except (TypeError, ValueError):
+
+        except (
+            TypeError,
+            ValueError,
+            OverflowError,
+        ):
             defect_probability = None
+
+        if (
+            defect_probability is not None
+            and not (
+                0.0 <= defect_probability <= 1.0
+            )
+        ):
+            defect_probability = None
+
+        simulated_defect = self._to_bool(
+            decision.get(
+                "simulated_defect",
+                False,
+            )
+        )
 
         # Не сохраняем устаревшие рекомендации
         # в JSON решения.
@@ -434,6 +691,16 @@ class MeasurementLogger:
             for key, value in decision.items()
             if key != "recommendation"
         }
+
+        decision_to_save.update({
+            "experiment_id": experiment_id,
+            "run_id": run_id,
+            "simulated_defect": simulated_defect,
+        })
+
+        # -----------------------------------------------------
+        # Запись
+        # -----------------------------------------------------
 
         with self.get_connection() as connection:
 
@@ -459,24 +726,40 @@ class MeasurementLogger:
                 """,
                 (
                     measurement_record_id,
+
                     product_id,
+
                     decision.get("item_id"),
-                    decision.get("action", "HOLD"),
+
+                    decision.get(
+                        "action",
+                        "HOLD",
+                    ),
+
                     decision.get("reason"),
+
                     decision.get("actual_status"),
+
                     decision.get("ml_status"),
+
                     defect_probability,
-                    int(bool(decision.get("simulated_defect", False))),
+
+                    int(simulated_defect),
+
                     json.dumps(
                         warning,
                         ensure_ascii=False,
                     ) if warning is not None else None,
+
                     json.dumps(
                         decision_to_save,
                         ensure_ascii=False,
                     ),
+
                     experiment_id,
+
                     run_id,
+
                     created_at,
                 ),
             )
@@ -510,9 +793,12 @@ class MeasurementLogger:
             LIMIT ?
         """
 
-        values.append(max(1, int(limit)))
+        values.append(
+            max(1, int(limit))
+        )
 
         with self.get_connection() as connection:
+
             rows = connection.execute(
                 query,
                 values,
@@ -521,25 +807,39 @@ class MeasurementLogger:
         results = []
 
         for row in rows:
+
             record = dict(row)
 
             record["process_warning"] = (
-                json.loads(record["process_warning_json"])
-                if record.get("process_warning_json")
-                else None
+                self._safe_json_loads(
+                    record.get("process_warning_json"),
+                    default=None,
+                )
             )
 
             # Устаревший recommendation_json не удаляется
             # из SQLite, но больше не используется приложением.
-            record.pop("recommendation_json", None)
-
-            record["decision"] = json.loads(
-                record.pop("decision_json")
+            record.pop(
+                "recommendation_json",
+                None,
             )
+
+            decision = self._safe_json_loads(
+                record.pop("decision_json", None),
+                default={},
+            )
+
+            if not isinstance(decision, dict):
+                decision = {}
 
             # Убираем возможные старые рекомендации
             # из исторического JSON решения.
-            record["decision"].pop("recommendation", None)
+            decision.pop(
+                "recommendation",
+                None,
+            )
+
+            record["decision"] = decision
 
             results.append(record)
 
@@ -561,7 +861,11 @@ class MeasurementLogger:
                 (record_id,),
             ).fetchone()
 
-        return self._convert_row(row) if row else None
+        return (
+            self._convert_row(row)
+            if row
+            else None
+        )
 
     def get_all_records(
         self,
@@ -584,7 +888,9 @@ class MeasurementLogger:
             LIMIT ?
         """
 
-        values.append(max(1, int(limit)))
+        values.append(
+            max(1, int(limit))
+        )
 
         with self.get_connection() as connection:
 
@@ -598,7 +904,11 @@ class MeasurementLogger:
             for row in rows
         ]
 
-    def get_experiment_records(self, experiment_id, limit=10000):
+    def get_experiment_records(
+        self,
+        experiment_id,
+        limit=10000,
+    ):
         return self.get_all_records(
             experiment_id=experiment_id,
             limit=limit,
@@ -643,6 +953,7 @@ class MeasurementLogger:
         """ + where
 
         with self.get_connection() as connection:
+
             row = connection.execute(
                 query,
                 values,
@@ -687,6 +998,7 @@ class MeasurementLogger:
         """ + where
 
         with self.get_connection() as connection:
+
             row = connection.execute(
                 query,
                 values,
@@ -694,6 +1006,7 @@ class MeasurementLogger:
 
         return {
             "total": row["total"] or 0,
+
             "generated_defects": (
                 row["generated_defects"] or 0
             ),
@@ -737,25 +1050,113 @@ class MeasurementLogger:
 
     @staticmethod
     def _convert_row(row):
+        """
+        Преобразует SQLite Row в словарь.
+
+        Сохраняет совместимость с DatasetBuilder
+        и остальными компонентами приложения.
+        """
+
         if row is None:
             return None
 
         record = dict(row)
 
-        record["measurements"] = json.loads(
-            record.pop("measurements_json")
+        record["measurements"] = (
+            MeasurementLogger._safe_json_loads(
+                record.pop("measurements_json", None),
+                default={},
+            )
         )
 
-        record["defects"] = json.loads(
-            record.pop("defects_json")
+        record["defects"] = (
+            MeasurementLogger._safe_json_loads(
+                record.pop("defects_json", None),
+                default=[],
+            )
         )
 
-        record["result"] = json.loads(
-            record.pop("result_json")
+        record["result"] = (
+            MeasurementLogger._safe_json_loads(
+                record.pop("result_json", None),
+                default={},
+            )
         )
 
-        record["injected_defects"] = json.loads(
-            record.pop("injected_defects_json", "[]")
+        record["injected_defects"] = (
+            MeasurementLogger._safe_json_loads(
+                record.pop("injected_defects_json", None),
+                default=[],
+            )
+        )
+
+        # Нормализуем идентификаторы верхнего уровня.
+        record["experiment_id"] = (
+            MeasurementLogger._normalize_identifier(
+                record.get("experiment_id")
+            )
+        )
+
+        record["run_id"] = (
+            MeasurementLogger._normalize_identifier(
+                record.get("run_id")
+            )
+        )
+
+        # Обеспечиваем корректную структуру вложенного результата.
+        if not isinstance(record["result"], dict):
+            record["result"] = {}
+
+        # Для старых записей, где идентификаторы могли
+        # сохраниться только внутри result_json.
+        if record["experiment_id"] is None:
+            record["experiment_id"] = (
+                MeasurementLogger._normalize_identifier(
+                    record["result"].get("experiment_id")
+                )
+            )
+
+        if record["run_id"] is None:
+            record["run_id"] = (
+                MeasurementLogger._normalize_identifier(
+                    record["result"].get("run_id")
+                )
+            )
+
+        # Согласуем признак искусственного дефекта.
+        record["simulated_defect"] = (
+            MeasurementLogger._to_bool(
+                record.get("simulated_defect", False)
+            )
+            or MeasurementLogger._to_bool(
+                record["result"].get(
+                    "simulated_defect",
+                    False,
+                )
+            )
+            or bool(record["injected_defects"])
+        )
+
+        # Обновляем вложенный результат для совместимости
+        # с компонентами, которые используют record["result"].
+        record["result"].setdefault(
+            "experiment_id",
+            record["experiment_id"],
+        )
+
+        record["result"].setdefault(
+            "run_id",
+            record["run_id"],
+        )
+
+        record["result"].setdefault(
+            "simulated_defect",
+            record["simulated_defect"],
+        )
+
+        record["result"].setdefault(
+            "injected_defects",
+            record["injected_defects"],
         )
 
         return record

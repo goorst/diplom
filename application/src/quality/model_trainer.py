@@ -31,12 +31,6 @@ class ModelTrainer:
     Обучение и сравнительная оценка алгоритмов классификации
     качества изделий.
 
-    Сравниваемые модели:
-    - Random Forest;
-    - Extra Trees;
-    - Gradient Boosting;
-    - Voting Classifier.
-
     Обучение выполняется на Train.
     Выбор модели и подбор порога выполняются на Validation.
     Финальная оценка выполняется на Test.
@@ -83,12 +77,82 @@ class ModelTrainer:
         self.test_results = {}
         self.probability_diagnostics = []
 
-        # ID датасета, на котором обучалась модель.
         self.dataset_id = None
 
     # =========================================================
-    # ПРОВЕРКА ДАТАСЕТА
+    # ПРОВЕРКА ДАННЫХ
     # =========================================================
+
+    @staticmethod
+    def _validate_target(
+        target,
+        expected_length=None,
+        name="Целевая переменная",
+        require_both_classes=False
+    ):
+        """Строго проверяет целевую переменную 0/1."""
+
+        try:
+            target = pd.to_numeric(
+                pd.Series(target).reset_index(drop=True),
+                errors="raise"
+            )
+        except (TypeError, ValueError) as error:
+            raise ValueError(
+                f"{name} должна содержать только числовые "
+                "значения 0 и 1."
+            ) from error
+
+        if target.empty:
+            raise ValueError(f"{name} не должна быть пустой.")
+
+        if (
+            expected_length is not None
+            and len(target) != expected_length
+        ):
+            raise ValueError(
+                f"Количество значений в {name} не совпадает "
+                "с количеством записей."
+            )
+
+        if target.isna().any():
+            raise ValueError(
+                f"{name} содержит пропуски."
+            )
+
+        if not target.isin([0, 1]).all():
+            raise ValueError(
+                f"{name} должна содержать только классы "
+                "0 (GOOD) и 1 (DEFECT)."
+            )
+
+        target = target.astype(int)
+
+        if require_both_classes and target.nunique() != 2:
+            raise ValueError(
+                f"{name} должна содержать оба класса: "
+                "GOOD (0) и DEFECT (1)."
+            )
+
+        return target
+
+    @staticmethod
+    def _validate_threshold(threshold):
+        """Проверяет порог классификации."""
+
+        try:
+            threshold = float(threshold)
+        except (TypeError, ValueError) as error:
+            raise ValueError(
+                "Порог классификации должен быть числом от 0 до 1."
+            ) from error
+
+        if not np.isfinite(threshold) or not 0 <= threshold <= 1:
+            raise ValueError(
+                "Порог классификации должен находиться в диапазоне [0, 1]."
+            )
+
+        return threshold
 
     @staticmethod
     def _validate_dataframe(
@@ -96,6 +160,8 @@ class ModelTrainer:
         name,
         require_both_classes=True
     ):
+        """Проверяет структуру и содержимое выборки."""
+
         if not isinstance(dataframe, pd.DataFrame):
             raise TypeError(
                 f"{name} должен быть pandas DataFrame."
@@ -120,24 +186,112 @@ class ModelTrainer:
                 f"{', '.join(sorted(missing))}"
             )
 
-        if dataframe["target"].isna().any():
+        if dataframe["product_id"].isna().any():
             raise ValueError(
-                f"{name} содержит пустые целевые метки."
+                f"{name} содержит записи без product_id."
             )
 
-        target = set(
-            dataframe["target"].astype(int).unique()
+        if dataframe["experiment_id"].isna().any():
+            raise ValueError(
+                f"{name} содержит записи без experiment_id."
+            )
+
+        target = ModelTrainer._validate_target(
+            dataframe["target"],
+            expected_length=len(dataframe),
+            name=f"{name}: target",
+            require_both_classes=require_both_classes
         )
 
-        if not target.issubset({0, 1}):
+        return target
+
+    @staticmethod
+    def _validate_probabilities(
+        probabilities,
+        classes,
+        expected_length
+    ):
+        """Проверяет размерность и значения матрицы вероятностей."""
+
+        try:
+            probabilities = np.asarray(
+                probabilities,
+                dtype=float
+            )
+        except (TypeError, ValueError) as error:
             raise ValueError(
-                f"{name}: target должен содержать только 0 и 1."
+                "Не удалось преобразовать вероятности в числовую матрицу."
+            ) from error
+
+        classes = np.asarray(classes)
+
+        if probabilities.ndim != 2:
+            raise ValueError(
+                "Матрица вероятностей должна иметь два измерения."
             )
 
-        if require_both_classes and len(target) < 2:
+        if probabilities.shape[0] != expected_length:
             raise ValueError(
-                f"{name} должен содержать оба класса: GOOD и DEFECT."
+                "Количество строк вероятностей не совпадает "
+                "с количеством записей."
             )
+
+        if probabilities.shape[1] != len(classes):
+            raise ValueError(
+                "Количество столбцов вероятностей не совпадает "
+                "с количеством классов."
+            )
+
+        if probabilities.shape[1] == 0:
+            raise ValueError(
+                "Модель не вернула вероятности классов."
+            )
+
+        if not np.isfinite(probabilities).all():
+            raise ValueError(
+                "Матрица вероятностей содержит NaN или бесконечность."
+            )
+
+        if (
+            (probabilities < 0).any()
+            or (probabilities > 1).any()
+        ):
+            raise ValueError(
+                "Вероятности должны находиться в диапазоне [0, 1]."
+            )
+
+        if not np.allclose(
+            probabilities.sum(axis=1),
+            1.0,
+            atol=1e-5
+        ):
+            raise ValueError(
+                "Сумма вероятностей классов должна быть равна 1."
+            )
+
+        return probabilities
+
+    @staticmethod
+    def _get_class_indices(classes):
+        """Возвращает индексы классов модели."""
+
+        classes = np.asarray(classes)
+
+        class_indices = {
+            int(class_value): index
+            for index, class_value in enumerate(classes)
+        }
+
+        if 1 not in class_indices:
+            raise ValueError(
+                "Модель не обучена распознавать класс DEFECT."
+            )
+
+        return class_indices
+
+    # =========================================================
+    # ЗАГРУЗКА И ПРОВЕРКА ВЫБОРОК
+    # =========================================================
 
     def _load_datasets(
         self,
@@ -147,20 +301,34 @@ class ModelTrainer:
     ):
         """Получает три выборки и проверяет непересечение experiment_id."""
 
-        if (
-            train_dataframe is None
-            or validation_dataframe is None
-            or test_dataframe is None
-        ):
+        supplied = [
+            train_dataframe,
+            validation_dataframe,
+            test_dataframe
+        ]
+
+        supplied_count = sum(
+            dataframe is not None
+            for dataframe in supplied
+        )
+
+        if supplied_count not in (0, 3):
+            raise ValueError(
+                "Необходимо передать либо все три выборки "
+                "(Train, Validation, Test), либо ни одной."
+            )
+
+        if supplied_count == 0:
             info = self.dataset_builder.build_dataset()
 
             train_dataframe = info["train_dataframe"]
             validation_dataframe = info["validation_dataframe"]
             test_dataframe = info["test_dataframe"]
 
-            # Получаем ID из информации о сформированном датасете.
-            if self.dataset_id is None:
-                self.dataset_id = info.get("dataset_id")
+            builder_dataset_id = info.get("dataset_id")
+
+            if builder_dataset_id is not None:
+                self.dataset_id = str(builder_dataset_id)
 
         train = train_dataframe.copy()
         validation = validation_dataframe.copy()
@@ -175,7 +343,7 @@ class ModelTrainer:
         self._validate_dataframe(
             validation,
             "Валидационная выборка",
-            False
+            True
         )
 
         self._validate_dataframe(
@@ -208,45 +376,50 @@ class ModelTrainer:
     def _prepare_features(
         self,
         train_dataframe,
-        evaluation_dataframe
+        evaluation_dataframe,
+        feature_manager=None
     ):
         """
         Формирует матрицы признаков.
 
-        Обработчик признаков определяется по Train.
+        Обработчик признаков определяется исключительно по Train.
+        При передаче существующего feature_manager повторно
+        используется уже определённая структура признаков.
         """
 
-        feature_manager = EnsembleModel(
-            random_state=self.random_state
-        )
+        if feature_manager is None:
+            feature_manager = EnsembleModel(
+                random_state=self.random_state
+            )
 
-        x_train = feature_manager._select_features(
-            train_dataframe,
-            training=True
-        )
+            x_train = feature_manager._select_features(
+                train_dataframe,
+                training=True
+            )
+        else:
+            x_train = None
 
         x_evaluation = feature_manager._select_features(
             evaluation_dataframe
         )
 
-        y_train = (
-            train_dataframe["target"]
-            .astype(int)
-            .reset_index(drop=True)
-        )
-
-        y_evaluation = (
-            evaluation_dataframe["target"]
-            .astype(int)
-            .reset_index(drop=True)
-        )
-
-        if y_train.value_counts().min() < 2:
-            raise ValueError(
-                "В Train должно быть минимум два примера каждого класса."
+        if x_train is not None:
+            y_train = self._validate_target(
+                train_dataframe["target"],
+                expected_length=len(train_dataframe),
+                name="Train target",
+                require_both_classes=True
             )
+        else:
+            y_train = None
 
-        if x_train.shape[1] == 0:
+        y_evaluation = self._validate_target(
+            evaluation_dataframe["target"],
+            expected_length=len(evaluation_dataframe),
+            name="Evaluation target"
+        )
+
+        if x_train is not None and x_train.shape[1] == 0:
             raise ValueError(
                 "Не удалось определить признаки для обучения."
             )
@@ -264,7 +437,7 @@ class ModelTrainer:
     # =========================================================
 
     def _build_individual_models(self, feature_manager):
-        """Создаёт отдельные модели с одинаковой обработкой признаков."""
+        """Создаёт отдельные модели с одинаковой структурой признаков."""
 
         random_forest = Pipeline(
             steps=[
@@ -346,23 +519,23 @@ class ModelTrainer:
         classes,
         threshold=0.5
     ):
-        """
-        Рассчитывает метрики при заданном пороге классификации.
+        """Рассчитывает метрики при заданном пороге классификации."""
 
-        DEFECT определяется по вероятности класса 1.
-        """
+        y_test = ModelTrainer._validate_target(
+            y_test,
+            name="Оцениваемая целевая переменная"
+        )
 
-        class_indices = {
-            int(class_value): index
-            for index, class_value in enumerate(classes)
-        }
+        threshold = ModelTrainer._validate_threshold(threshold)
 
-        defect_index = class_indices.get(1)
+        probabilities = ModelTrainer._validate_probabilities(
+            probabilities,
+            classes,
+            expected_length=len(y_test)
+        )
 
-        if defect_index is None:
-            raise ValueError(
-                "Модель не обучена распознавать класс DEFECT."
-            )
+        class_indices = ModelTrainer._get_class_indices(classes)
+        defect_index = class_indices[1]
 
         defect_probabilities = probabilities[:, defect_index]
 
@@ -424,7 +597,11 @@ class ModelTrainer:
                 )
             ),
             "roc_auc": roc_auc,
-            "threshold": float(threshold),
+            "threshold": threshold,
+            "classes": [
+                int(value)
+                for value in classes
+            ],
             "confusion_matrix": matrix.tolist(),
             "classification_report": report,
             "predictions": predictions.astype(int).tolist(),
@@ -460,29 +637,32 @@ class ModelTrainer:
         y_validation
     ):
         """
-        Подбирает порог классификации исключительно на Validation.
+        Подбирает порог исключительно на Validation.
 
-        Основной критерий — F1 для класса DEFECT.
-
-        При одинаковом F1 выбирается вариант с большим Recall.
-        При равенстве F1 и Recall выбирается порог,
-        ближайший к 0.5.
+        Основной критерий — F1 для DEFECT.
+        При одинаковом F1 выбирается больший Recall.
+        При равенстве F1 и Recall — порог ближе к 0.5.
         """
+
+        y_validation = ModelTrainer._validate_target(
+            y_validation,
+            name="Validation target",
+            require_both_classes=True
+        )
 
         probabilities = model.predict_proba(x_validation)
 
-        class_indices = {
-            int(class_value): index
-            for index, class_value in enumerate(model.classes_)
-        }
+        probabilities = ModelTrainer._validate_probabilities(
+            probabilities,
+            model.classes_,
+            expected_length=len(y_validation)
+        )
 
-        defect_index = class_indices.get(1)
+        class_indices = ModelTrainer._get_class_indices(
+            model.classes_
+        )
 
-        if defect_index is None:
-            raise ValueError(
-                "Модель не распознаёт класс DEFECT."
-            )
-
+        defect_index = class_indices[1]
         defect_probabilities = probabilities[:, defect_index]
 
         best_threshold = 0.5
@@ -519,8 +699,8 @@ class ModelTrainer:
             )
 
             score = (
-                f1,
-                recall,
+                float(f1),
+                float(recall),
                 -abs(float(threshold) - 0.5)
             )
 
@@ -547,39 +727,63 @@ class ModelTrainer:
         probabilities,
         classes
     ):
-        """
-        Рассчитывает метрики отдельно для каждого изделия.
-        """
+        """Рассчитывает метрики отдельно для каждого изделия."""
 
-        class_indices = {
-            int(class_value): index
-            for index, class_value in enumerate(classes)
-        }
-
-        defect_index = class_indices.get(1)
-
-        if defect_index is None:
-            raise ValueError(
-                "Модель не обучена распознавать класс DEFECT."
+        if not isinstance(dataframe, pd.DataFrame):
+            raise TypeError(
+                "Ожидается pandas DataFrame."
             )
 
+        if "product_id" not in dataframe.columns:
+            raise ValueError(
+                "В таблице отсутствует product_id."
+            )
+
+        if "target" not in dataframe.columns:
+            raise ValueError(
+                "В таблице отсутствует target."
+            )
+
+        target = ModelTrainer._validate_target(
+            dataframe["target"],
+            expected_length=len(dataframe),
+            name="Per-product target"
+        )
+
+        predictions = np.asarray(predictions)
+
+        if predictions.ndim != 1:
+            raise ValueError(
+                "Прогнозы должны быть одномерным массивом."
+            )
+
+        if len(predictions) != len(dataframe):
+            raise ValueError(
+                "Количество прогнозов не совпадает "
+                "с количеством записей."
+            )
+
+        if not np.isin(predictions, [0, 1]).all():
+            raise ValueError(
+                "Прогнозы должны содержать только классы 0 и 1."
+            )
+
+        probabilities = ModelTrainer._validate_probabilities(
+            probabilities,
+            classes,
+            expected_length=len(dataframe)
+        )
+
+        class_indices = ModelTrainer._get_class_indices(classes)
+        defect_index = class_indices[1]
+
+        defect_probabilities = probabilities[:, defect_index]
+
         evaluation_data = pd.DataFrame({
-            "product_id": (
-                dataframe["product_id"]
-                .reset_index(drop=True)
-            ),
-            "target": (
-                dataframe["target"]
-                .astype(int)
-                .reset_index(drop=True)
-            ),
-            "prediction": np.asarray(
-                predictions,
-                dtype=int
-            ),
-            "defect_probability": np.asarray(
-                probabilities
-            )[:, defect_index]
+            "product_id": dataframe["product_id"].reset_index(drop=True),
+            "target": target,
+            "prediction": predictions.astype(int),
+            "defect_probability": defect_probabilities
         })
 
         results = {}
@@ -617,12 +821,14 @@ class ModelTrainer:
                 zero_division=0
             )
 
+            normalized_product_id = (
+                product_id.item()
+                if isinstance(product_id, np.generic)
+                else product_id
+            )
+
             results[str(product_id)] = {
-                "product_id": (
-                    product_id.item()
-                    if isinstance(product_id, np.generic)
-                    else product_id
-                ),
+                "product_id": normalized_product_id,
                 "records": int(len(group)),
                 "good_count": int((y_true == 0).sum()),
                 "defect_count": int((y_true == 1).sum()),
@@ -673,28 +879,50 @@ class ModelTrainer:
         model_name,
         threshold
     ):
-        """
-        Формирует построчную диагностику вероятностей DEFECT.
+        """Формирует построчную диагностику вероятностей DEFECT."""
 
-        Validation используется для анализа и выбора модели.
-        Test добавляется только после фиксации модели и порога.
-        """
-
-        class_indices = {
-            int(class_value): index
-            for index, class_value in enumerate(classes)
-        }
-
-        defect_index = class_indices.get(1)
-
-        if defect_index is None:
-            raise ValueError(
-                "Модель не обучена распознавать класс DEFECT."
+        if not isinstance(dataframe, pd.DataFrame):
+            raise TypeError(
+                "Ожидается pandas DataFrame."
             )
 
-        defect_probabilities = np.asarray(probabilities)[:, defect_index]
-        y_true = dataframe["target"].astype(int).to_numpy()
-        predictions = (defect_probabilities >= threshold).astype(int)
+        required_columns = {
+            "target",
+            "experiment_id",
+            "product_id"
+        }
+
+        missing = required_columns - set(dataframe.columns)
+
+        if missing:
+            raise ValueError(
+                "Для диагностики отсутствуют колонки: "
+                f"{', '.join(sorted(missing))}"
+            )
+
+        target = ModelTrainer._validate_target(
+            dataframe["target"],
+            expected_length=len(dataframe),
+            name=f"{split_name} target"
+        )
+
+        threshold = ModelTrainer._validate_threshold(threshold)
+
+        probabilities = ModelTrainer._validate_probabilities(
+            probabilities,
+            classes,
+            expected_length=len(dataframe)
+        )
+
+        class_indices = ModelTrainer._get_class_indices(classes)
+        defect_index = class_indices[1]
+
+        defect_probabilities = probabilities[:, defect_index]
+        y_true = target.to_numpy()
+
+        predictions = (
+            defect_probabilities >= threshold
+        ).astype(int)
 
         diagnostics = pd.DataFrame({
             "split": split_name,
@@ -702,13 +930,19 @@ class ModelTrainer:
             "experiment_id": dataframe["experiment_id"].astype(str).to_numpy(),
             "product_id": dataframe["product_id"].to_numpy(),
             "target": y_true,
-            "true_class": np.where(y_true == 1, "DEFECT", "GOOD"),
+            "true_class": np.where(
+                y_true == 1,
+                "DEFECT",
+                "GOOD"
+            ),
             "defect_probability": defect_probabilities,
             "prediction": predictions,
             "predicted_class": np.where(
-                predictions == 1, "DEFECT", "GOOD"
+                predictions == 1,
+                "DEFECT",
+                "GOOD"
             ),
-            "threshold": float(threshold),
+            "threshold": threshold,
             "correct": predictions == y_true
         })
 
@@ -749,6 +983,16 @@ class ModelTrainer:
     def _save_results(self):
         """Сохраняет отчёты и обученные модели."""
 
+        if self.comparison is None or self.comparison.empty:
+            raise RuntimeError(
+                "Нет результатов сравнения для сохранения."
+            )
+
+        if self.best_model_object is None:
+            raise RuntimeError(
+                "Не определена лучшая модель."
+            )
+
         self.output_dir.mkdir(
             parents=True,
             exist_ok=True
@@ -777,7 +1021,16 @@ class ModelTrainer:
             "models": self.results,
             "best_model": self.best_model_name,
             "best_threshold": self.best_threshold,
-            "selection_metric": "validation_f1",
+            "selection_metric": "predefined_primary_model",
+            "primary_model": "Voting Classifier",
+            "model_roles": {
+                "primary": "Voting Classifier",
+                "base_and_comparison": [
+                    "Random Forest",
+                    "Extra Trees",
+                    "Gradient Boosting"
+                ]
+            },
             "test_results": self.test_results
         }
 
@@ -830,7 +1083,10 @@ class ModelTrainer:
         )
 
         diagnostics_dataframe = (
-            pd.concat(self.probability_diagnostics, ignore_index=True)
+            pd.concat(
+                self.probability_diagnostics,
+                ignore_index=True
+            )
             if self.probability_diagnostics
             else pd.DataFrame()
         )
@@ -841,8 +1097,10 @@ class ModelTrainer:
             encoding="utf-8-sig"
         )
 
-        probability_summary = self._summarize_probability_diagnostics(
-            diagnostics_dataframe
+        probability_summary = (
+            self._summarize_probability_diagnostics(
+                diagnostics_dataframe
+            )
         )
 
         probability_summary.to_csv(
@@ -876,42 +1134,34 @@ class ModelTrainer:
         Обучает модели на Train, выбирает по Validation,
         финально оценивает на Test.
 
-        Для обратной совместимости сохранён порядок первых
-        двух аргументов: train_dataframe, test_dataframe.
+        Порядок аргументов train_dataframe, test_dataframe
+        сохранён для обратной совместимости.
 
-        dataset_id — идентификатор датасета, на котором
-        выполняется обучение. Он сохраняется вместе с результатами.
-
-        Если выборки передаются вручную, необходимо передать
-        все три выборки.
+        Для ручной передачи необходимо указать все три выборки.
         """
 
-        # Сохраняем ID перед загрузкой выборок.
-        # Если ID не передан, попробуем получить его из DatasetBuilder.
-        if dataset_id is not None:
-            self.dataset_id = str(dataset_id)
-        else:
-            builder_dataset_id = getattr(
-                self.dataset_builder,
-                "dataset_id",
-                None
-            )
+        self.dataset_id = (
+            str(dataset_id)
+            if dataset_id is not None
+            else None
+        )
 
-            self.dataset_id = (
-                str(builder_dataset_id)
-                if builder_dataset_id is not None
-                else None
-            )
+        supplied = [
+            train_dataframe,
+            test_dataframe,
+            validation_dataframe
+        ]
 
-        if (
-            train_dataframe is not None
-            and test_dataframe is not None
-            and validation_dataframe is None
-        ):
+        supplied_count = sum(
+            dataframe is not None
+            for dataframe in supplied
+        )
+
+        if supplied_count not in (0, 3):
             raise ValueError(
-                "Для ручной передачи данных укажите все три выборки: "
+                "Необходимо передать все три выборки: "
                 "train_dataframe, test_dataframe и validation_dataframe. "
-                "Либо вызовите train() без аргументов."
+                "Либо вызвать train() без аргументов."
             )
 
         (
@@ -919,15 +1169,19 @@ class ModelTrainer:
             validation_dataframe,
             test_dataframe
         ) = self._load_datasets(
-            train_dataframe,
-            validation_dataframe,
-            test_dataframe
+            train_dataframe=train_dataframe,
+            validation_dataframe=validation_dataframe,
+            test_dataframe=test_dataframe
         )
 
         self.results = {}
         self.individual_models = {}
         self.test_results = {}
         self.probability_diagnostics = []
+
+        # -----------------------------------------------------
+        # ПОДГОТОВКА ПРИЗНАКОВ
+        # -----------------------------------------------------
 
         (
             feature_manager,
@@ -940,6 +1194,8 @@ class ModelTrainer:
             validation_dataframe
         )
 
+        # Используем тот же feature_manager, который был
+        # определён на Train. Повторный выбор признаков не выполняется.
         (
             _,
             _,
@@ -948,7 +1204,8 @@ class ModelTrainer:
             y_test
         ) = self._prepare_features(
             train_dataframe,
-            test_dataframe
+            test_dataframe,
+            feature_manager=feature_manager
         )
 
         # -----------------------------------------------------
@@ -984,7 +1241,9 @@ class ModelTrainer:
                 threshold
             )
 
-            validation_probabilities = model.predict_proba(x_validation)
+            validation_probabilities = model.predict_proba(
+                x_validation
+            )
 
             self.probability_diagnostics.append(
                 self._build_probability_diagnostics(
@@ -1026,6 +1285,11 @@ class ModelTrainer:
             )
         )
 
+        # Синхронизируем порог с самой моделью.
+        # predict(), predict_quality(), evaluate() и save()
+        # будут использовать именно этот порог.
+        self.ensemble_model.threshold = ensemble_threshold
+
         ensemble_probabilities = (
             self.ensemble_model.predict_proba(
                 validation_dataframe
@@ -1060,7 +1324,7 @@ class ModelTrainer:
         )
 
         # -----------------------------------------------------
-        # ВЫБОР ЛУЧШЕЙ МОДЕЛИ ПО VALIDATION
+        # СРАВНЕНИЕ МОДЕЛЕЙ И НАЗНАЧЕНИЕ ОСНОВНОЙ МОДЕЛИ
         # -----------------------------------------------------
 
         comparison_rows = []
@@ -1076,6 +1340,8 @@ class ModelTrainer:
                 "threshold": metrics["threshold"]
             })
 
+        # Ранжирование сохраняется для исследовательского сравнения.
+        # Оно НЕ определяет основную модель системы.
         self.comparison = pd.DataFrame(
             comparison_rows
         ).sort_values(
@@ -1084,19 +1350,20 @@ class ModelTrainer:
             na_position="last"
         ).reset_index(drop=True)
 
-        self.best_model_name = str(
-            self.comparison.iloc[0]["model"]
-        )
+        # Voting Classifier заранее определён как основная модель.
+        # Индивидуальные алгоритмы используются как базовые модели
+        # ансамбля и самостоятельные объекты сравнения.
+        self.best_model_name = "Voting Classifier"
+        self.best_model_object = self.ensemble_model
 
-        self.best_model_object = (
-            self.ensemble_model
-            if self.best_model_name == "Voting Classifier"
-            else self.individual_models[self.best_model_name]
-        )
-
+        # Используется порог, подобранный для ансамбля на Validation.
         self.best_threshold = float(
-            self.results[self.best_model_name]["threshold"]
+            self.results["Voting Classifier"]["threshold"]
         )
+
+        # Синхронизация порога гарантирует, что сохранённая модель,
+        # predict() и predict_quality() используют одно значение.
+        self.ensemble_model.threshold = self.best_threshold
 
         # -----------------------------------------------------
         # ФИНАЛЬНАЯ ОЦЕНКА НА TEST
@@ -1117,10 +1384,14 @@ class ModelTrainer:
             )
 
         else:
-            best_test = self._evaluate_model(
-                self.best_model_object,
-                x_test,
+            test_probabilities = (
+                self.best_model_object.predict_proba(x_test)
+            )
+
+            best_test = self._evaluate_probabilities(
                 y_test,
+                test_probabilities,
+                self.best_model_object.classes_,
                 self.best_threshold
             )
 
@@ -1158,16 +1429,14 @@ class ModelTrainer:
         # ВЫВОД РЕЗУЛЬТАТОВ
         # -----------------------------------------------------
 
-        print("\n======= ВЫБОР МОДЕЛИ ПО VALIDATION =======")
+        print("\n======= СРАВНЕНИЕ МОДЕЛЕЙ НА VALIDATION =======")
 
         print(
-            self.comparison.to_string(
-                index=False
-            )
+            self.comparison.to_string(index=False)
         )
 
         print(
-            f"\nВыбрана модель: {self.best_model_name}"
+            f"\nОсновная модель системы: {self.best_model_name}"
         )
 
         print(

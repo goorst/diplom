@@ -29,6 +29,9 @@ class ConveyorSimulator:
     6. ML-классификация.
     7. Формирование результата контроля.
     8. Сохранение измерения и статистики.
+
+    experiment_id идентифицирует независимый эксперимент.
+    run_id идентифицирует отдельный запуск внутри эксперимента.
     """
 
     MEASUREMENT_PREFIX = "measurement__"
@@ -369,6 +372,13 @@ class ConveyorSimulator:
     # ---------------------------------------------------------
 
     def start_experiment(self, name=None):
+        """
+        Создаёт новый независимый эксперимент.
+
+        Новый эксперимент получает новый experiment_id
+        и новый run_id.
+        """
+
         self.experiment_id = str(uuid4())
 
         self.experiment_name = (
@@ -392,8 +402,17 @@ class ConveyorSimulator:
         return self.experiment_id
 
     def start_run(self):
-        if self.experiment_id is None:
-            self.start_experiment()
+        """
+        Создаёт новый запуск внутри текущего эксперимента.
+
+        experiment_id при этом сохраняется.
+        """
+
+        if not self.experiment_id:
+            raise RuntimeError(
+                "Нельзя начать запуск без experiment_id. "
+                "Сначала создайте эксперимент."
+            )
 
         self.run_id = str(uuid4())
 
@@ -404,6 +423,27 @@ class ConveyorSimulator:
         self.run_item_counter = 0
 
         return self.run_id
+
+    def _ensure_experiment_started(self):
+        """
+        Проверяет наличие идентификаторов эксперимента и запуска.
+
+        Если оба отсутствуют, создаёт новый эксперимент.
+        Если отсутствует только run_id, создаёт новый запуск
+        в рамках существующего эксперимента.
+        """
+
+        if not self.experiment_id:
+            self.start_experiment()
+            return
+
+        if not self.run_id:
+            self.start_run()
+
+        if not self.experiment_id or not self.run_id:
+            raise RuntimeError(
+                "Не удалось создать идентификаторы эксперимента."
+            )
 
     def get_experiment_info(self):
         return {
@@ -523,8 +563,7 @@ class ConveyorSimulator:
                 "Не выбрано изделие для симуляции."
             )
 
-        if self.experiment_id is None or self.run_id is None:
-            self.start_experiment()
+        self._ensure_experiment_started()
 
         (
             product_generator,
@@ -655,7 +694,14 @@ class ConveyorSimulator:
             "run_item_number": self.run_item_counter,
         })
 
-        # 7. Сохраняем измерение.
+        # 7. Проверка идентификаторов перед сохранением.
+        if not self.experiment_id or not self.run_id:
+            raise RuntimeError(
+                "Невозможно сохранить изделие без "
+                "experiment_id и run_id."
+            )
+
+        # 8. Сохранение измерения.
         measurement_record_id = (
             self.measurement_logger.log_result(
                 result,
@@ -666,7 +712,7 @@ class ConveyorSimulator:
             )
         )
 
-        # 8. Обновляем статистику контроля качества.
+        # 9. Обновление статистики контроля качества.
         control_decision = self.quality_controller.process_item(
             result
         )
@@ -677,7 +723,7 @@ class ConveyorSimulator:
             "measurement_record_id": measurement_record_id,
         })
 
-        # 9. Сохраняем решение отдельно от измерения.
+        # 10. Сохранение решения отдельно от измерения.
         self.measurement_logger.log_control_decision(
             control_decision,
             measurement_record_id=measurement_record_id,
@@ -685,7 +731,6 @@ class ConveyorSimulator:
             run_id=self.run_id,
         )
 
-        # Возвращаем результат для GUI.
         result["measurement_record_id"] = measurement_record_id
         result["control_decision"] = control_decision
 

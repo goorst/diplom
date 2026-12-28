@@ -445,11 +445,17 @@ class ParameterDialog(QDialog):
 
 class ProductsPage(QWidget):
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, product_manager=None, document_manager=None):
+        """Страница номенклатуры с поддержкой внедрения общих менеджеров.
+
+        Необязательные аргументы сохраняют обратную совместимость:
+        при прямом создании страницы менеджеры будут созданы автоматически.
+        В MainWindow рекомендуется передавать общие экземпляры менеджеров.
+        """
         super().__init__(parent)
 
-        self.product_manager = ProductManager()
-        self.document_manager = DocumentManager()
+        self.product_manager = product_manager if product_manager is not None else ProductManager()
+        self.document_manager = document_manager if document_manager is not None else DocumentManager()
         self.document_parser = DocumentParser()
 
         self.current_product_id = None

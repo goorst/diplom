@@ -100,6 +100,7 @@ class DatasetPage(QWidget):
         self.trainer = None
 
         self.worker = None
+        self._analytics_loaded = False
 
         self.build_ui()
 
@@ -615,9 +616,12 @@ class DatasetPage(QWidget):
     # =====================================================
 
     def on_inner_tab_changed(self, index):
-        """Обрабатывает переход на вкладку аналитики."""
+        """Загружает сохранённую аналитику только при первом открытии."""
 
-        if self.inner_tabs.widget(index) == self.analytics_page:
+        if (
+            self.inner_tabs.widget(index) == self.analytics_page
+            and not self._analytics_loaded
+        ):
             self.load_saved_analytics()
 
     def load_saved_analytics(self):
@@ -640,6 +644,7 @@ class DatasetPage(QWidget):
             dataset_info = builder.load_saved_dataset()
 
             if dataset_info is None:
+                self._analytics_loaded = True
                 self.builder = None
                 self.dataset_info = None
                 self.trainer = None
@@ -707,6 +712,7 @@ class DatasetPage(QWidget):
                     "Данные датасета восстановлены из предыдущего запуска."
                 )
 
+                self._analytics_loaded = True
                 return
 
             with open(
@@ -752,6 +758,7 @@ class DatasetPage(QWidget):
                     "Результаты старого обучения не используются."
                 )
 
+                self._analytics_loaded = True
                 return
 
             # -------------------------------------------------
@@ -779,6 +786,7 @@ class DatasetPage(QWidget):
                     "обучить модели."
                 )
 
+                self._analytics_loaded = True
                 return
 
             # -------------------------------------------------
@@ -789,31 +797,84 @@ class DatasetPage(QWidget):
 
             if comparison_path.is_file():
                 comparison = pd.read_csv(
-                    comparison_path
+                    comparison_path,
+                    encoding="utf-8-sig"
                 )
 
-            elif isinstance(report.get("results"), list):
-                comparison = pd.DataFrame(
-                    report["results"]
-                )
+            # В model_comparison.json ключ "models" — словарь, а не список.
+            # Если CSV отсутствует или неполон, восстанавливаем таблицу из JSON.
+            required_comparison_columns = {
+                "model", "accuracy", "precision", "recall", "f1"
+            }
 
-            elif isinstance(report.get("models"), list):
-                comparison = pd.DataFrame(
-                    report["models"]
+            if (
+                comparison.empty
+                or not required_comparison_columns.issubset(comparison.columns)
+            ):
+                saved_models = report.get("models", {})
+
+                if isinstance(saved_models, dict) and saved_models:
+                    comparison = pd.DataFrame([
+                        {"model": model_name, **model_metrics}
+                        for model_name, model_metrics in saved_models.items()
+                        if isinstance(model_metrics, dict)
+                    ])
+
+            if comparison.empty:
+                raise ValueError(
+                    "В сохранённом отчёте отсутствуют данные сравнения моделей."
                 )
 
             # -------------------------------------------------
             # 7. ВОССТАНОВЛЕНИЕ СЛОВАРЯ МЕТРИК
             # -------------------------------------------------
 
+            saved_models = report.get("models", {})
+            if not isinstance(saved_models, dict):
+                saved_models = {}
+
+            best_model_name = report.get("best_model")
+            best_validation_metrics = saved_models.get(
+                best_model_name,
+                {}
+            )
+
+            best_metrics = test_results.get("metrics", {})
+            test_dataframe = dataset_info.get("test_dataframe")
+
+            if test_dataframe is None:
+                raise ValueError(
+                    "В сохранённом датасете отсутствует тестовая выборка."
+                )
+
+            predictions = best_metrics.get("predictions")
+            probabilities = best_metrics.get("probabilities")
+
+            if predictions is None or probabilities is None:
+                raise ValueError(
+                    "Сохранённый отчёт не содержит прогнозов или вероятностей "
+                    "для тестовой выборки. Для восстановления полной аналитики "
+                    "необходимо повторно обучить модель."
+                )
+
+            if len(predictions) != len(test_dataframe):
+                raise ValueError(
+                    "Количество сохранённых прогнозов не совпадает "
+                    "с количеством записей Test."
+                )
+
+            if len(probabilities) != len(test_dataframe):
+                raise ValueError(
+                    "Количество сохранённых вероятностей не совпадает "
+                    "с количеством записей Test."
+                )
+
             metrics = {
-                "results": report.get(
-                    "results",
-                    report.get("models", [])
-                ),
+                "results": saved_models,
                 "comparison": comparison,
-                "best_model": report.get("best_model"),
+                "best_model": best_model_name,
                 "best_threshold": report.get("best_threshold"),
+                "best_validation_metrics": best_validation_metrics,
                 "selection_metric": report.get("selection_metric"),
                 "test_results": test_results,
             }
@@ -822,11 +883,15 @@ class DatasetPage(QWidget):
             # 8. ПЕРЕДАЧА ДАННЫХ В АНАЛИТИКУ
             # -------------------------------------------------
 
+            self.show_training_results(metrics)
+
             self.analytics_page.update_data(
                 dataset_info,
                 metrics,
                 None
             )
+
+            self._analytics_loaded = True
 
             self.training_status.setText(
                 "Сохранённый датасет и результаты обучения "
@@ -839,6 +904,7 @@ class DatasetPage(QWidget):
             )
 
         except Exception as error:
+            self._analytics_loaded = True
             self.analytics_page.update_data(
                 None,
                 None,
@@ -922,6 +988,7 @@ class DatasetPage(QWidget):
         if self.worker is not None:
             return
 
+        self._analytics_loaded = False
         self.analytics_updated.emit(None, None, None)
 
         self.trainer = None
@@ -951,6 +1018,7 @@ class DatasetPage(QWidget):
             return
 
         self.trainer = None
+        self._analytics_loaded = False
         self.clear_training_results()
 
         self.analytics_updated.emit(
@@ -988,7 +1056,7 @@ class DatasetPage(QWidget):
 
             self.training_status.setText(
                 "Обучение завершено успешно.\n"
-                f"Выбрана модель: {metrics['best_model']}"
+                f"Основная модель системы: {metrics['best_model']}"
             )
 
             self.result_label.setText(
@@ -1010,6 +1078,7 @@ class DatasetPage(QWidget):
             metrics,
             self.trainer
         )
+        self._analytics_loaded = True
 
         self.train_button.setEnabled(True)
         self.export_button.setEnabled(True)
